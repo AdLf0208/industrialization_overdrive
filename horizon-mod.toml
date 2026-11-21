@@ -1,0 +1,26 @@
+id = "industrialization_overdrive"
+name = "Industrialization Overdrive"
+version = "0.1.0"
+description = """A port of Industrialization Overdrive for Horizon: the Pyrolyse Oven, the mod's electric
+upgrade of its parent's coke oven. The oven is a 3x3x4 multiblock built from Modern Industrialization's
+bronze-plated bricks and a coil: the front and back layers are 17 casing positions that may hold an item,
+fluid or energy input hatch, and the two middle layers are 16 coil positions, whose block decides the
+batch size and the EU cost (cupronickel 8 at x1.0, kanthal 32 at x0.75). It runs the parent's coke-oven
+recipes read by type through recipes_of_type, plus its own 4 logs to 5 charcoal at 8 EU/t for 160 ticks,
+drawing its energy out of an energy input hatch and putting its product into an output hatch. The
+controller reports `formed`, how many members are missing, the hatch layout and the active tier, and
+/mod informs the harness. The other families of the mod (the Multi Processing Array, the Upgrade Stacker,
+the Vajra and the Multiblock Builder) are not ported yet; the creosote by-product is a recorded gap."""
+authors = ["White_Phantom", "AdLf0208"]
+# A native mod: Rust in src/, compiled by the launcher against the game build [native] pins, beside
+# the data/ and assets/ of the same package. The id is the resource namespace and the only identity.
+api = "0.2"
+side = "both"
+# registries: "May add blocks, items, mob effects and entity types to your worlds": the oven block and
+# its block entity are declared by this package, the shell it is built from by its parent.
+capabilities = ["registries"]
+
+[native]
+game = "26.3"
+horizon = "0a875da91dbb0fdcb7ba8c42c11341aa229af51a"
+mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"
