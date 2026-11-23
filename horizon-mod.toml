@@ -1,6 +1,6 @@
 id = "industrialization_overdrive"
 name = "Industrialization Overdrive"
-version = "0.1.0"
+version = "0.1.1"
 description = """A port of Industrialization Overdrive for Horizon: the Pyrolyse Oven, the mod's electric
 upgrade of its parent's coke oven. The oven is a 3x3x4 multiblock built from Modern Industrialization's
 bronze-plated bricks and a coil: the front and back layers are 17 casing positions that may hold an item,
@@ -24,3 +24,11 @@ capabilities = ["registries"]
 game = "26.3"
 horizon = "0a875da91dbb0fdcb7ba8c42c11341aa229af51a"
 mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"
+
+# The oven is a multiblock of the parent's blocks: its 33-member shell is 17
+# `bronze_plated_bricks` casing positions, 16 `cupronickel_coil`/`kanthal_coil` positions and the
+# item/energy hatches, and its recipe table proxies the parent's `coke_oven` kind by type. Without
+# the parent this package registers a controller nothing can form or feed, so the dependency is
+# declared here — the resolver reads this table, not the block ids or the README.
+[dependencies]
+modern_industrialization = { version = ">=0.2.3", reason = "The pyrolyse oven's shell is built from modern_industrialization's bronze_plated_bricks, its cupronickel and kanthal coils and its item and energy hatches, and its recipe table proxies the parent's coke_oven recipes by type; without it the controller cannot form, be fed or run.", url = "https://github.com/AdLf0208/modern_industrialization" }

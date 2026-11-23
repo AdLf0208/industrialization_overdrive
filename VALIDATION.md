@@ -1,8 +1,8 @@
-# Validation — the SDK ladder (slice 1, 2026-11-22)
+# Validation — the SDK ladder (0.1.1, review fixes, 2026-11-23)
 
 The `.hmod` ladder at the campaign pin, nightly
 `0a875da91dbb0fdcb7ba8c42c11341aa229af51a` / mixins `e59da9094f0c2fdda6c627fe9eff22dec6a906f0`,
-package **0.1.0**, built by **`launcher@0.2.92`**.
+package **0.1.1**, built by **`launcher@0.2.92`**.
 
 Every step ran through `ports/tools/build-slot.sh` (`--job W1-industrialization_overdrive`,
 `BUILD_LOCAL=1`: the second box has no SDK, no `wasm32-unknown-unknown` target and not the SDK
@@ -10,81 +10,61 @@ toolchain), `CARGO_INCREMENTAL=0`, no `--target-dir`, no private slot directory.
 
 | Step | Command | Result |
 |---|---|---|
-| pure core (red) | `cargo test --offline` with the tests and no implementation | **133 errors**, exit 101 — `sdk-test-red.log` |
-| pure core | `cargo test --offline` | **26 passed; 0 failed** — `sdk-test.log` |
+| transfer decision (red) | `cargo test --offline`, tests written first | **10 errors** (`transfer_count`/`Target` absent), exit 101 — `sdk-test-red-0.1.1.log` |
+| overflow rule (red) | the three new tests against the old tick logic (restored, run, reverted) | **3 failed / 2 passed**, exit 101 — `sdk-test-red-overflow-0.1.1.log` |
+| recipe selection (red) | the new test with the first-row-only selection | **0 passed / 1 failed** (`left: 0, right: 1`), exit 101 — `sdk-test-red-livelock-0.1.1.log` |
+| pure core | `cargo test --offline` | **30 passed; 0 failed** — `sdk-test.log` |
 | lints | `cargo clippy --offline --all-targets -- -D warnings` | exit 0, 0 warnings — `sdk-clippy.log` |
 | format | `cargo fmt --check` | clean |
-| package build | `cargo horizon-mod build` (twice, `rm -f Cargo.lock` before each) | byte-identical (`cmp`), no packed `Cargo.lock` — `sdk-build.log` |
-| package shape | `cargo horizon-mod check industrialization_overdrive.hmod` | exit 0, **49,707 B**, SHA-256 `cc3125fe89bc197c5ed30332871c6fbbd226aefe78a8e13ef62e4dae5ee3cbef`, **21 entries**, `0.1.0 (native-mod, format native-1/0a875da…/e59da909…, for 26.3)` — `sdk-check-artifact.log` |
+| package build | `cargo horizon-mod build` (twice, `rm -f Cargo.lock` before each; the packer's added lock stripped from each) | byte-identical (`cmp`), no packed `Cargo.lock` — `sdk-build.log` |
+| package shape | `cargo horizon-mod check industrialization_overdrive.hmod` | exit 0, **53,521 B**, SHA-256 `c4bca2573a5f6f114ccd1d61517bf5f79c4f06849a7b625bfc929f3dc6397509`, **21 entries**, `0.1.1 (native-mod, format native-1/0a875da…/e59da909…, for 26.3)` — `sdk-check-artifact.log` |
 | forward fit | `cargo horizon-mod fits industrialization_overdrive.hmod --build 0a875da` | `0a875da  made for`, exit 0 — `sdk-fits.log` |
 | forward fit (a later build) | `cargo horizon-mod fits industrialization_overdrive.hmod --build 0b14f8a` | `0b14f8a  fits`, exit 0 — `sdk-fits.log` |
 | package gate | `python3 ports/tools/verify-sdk-package.py industrialization_overdrive` | **1/1** |
-| API surface | `cargo horizon-mod check` | 358 API items (4 Part kinds, 1 capability, 84 fields or variants, 12 hooks, 23 hook arguments, 2 macros, 114 methods, 27 traits, 91 types) |
-| in-game game | `tools/build-two-mod.sh rebuild` | `Compiling industrialization_overdrive (1 of 2)` + `modern_industrialization (2 of 2)`, `native-0a875da-…` → `~/.cache/horizon-e2e/0a875da/industrialization_overdrive-two-mod/` — `industrialization_overdrive-e2e/two-mod-build.log` |
-| in-game (modded) | `tools/e2e.sh` on that game | **PASS** + `EXIT:0`, legs A–H — `industrialization_overdrive-e2e/e2e-launcher-two-mod-full.log` (the run's stdout + the guard's tail buffer, both raw files kept beside it) |
-| in-game (control) | the same command with `GAME=$CONTROL_GAME` | **FAIL** + `EXIT:1` — `e2e-control.log` (`block(8,101,0) = minecraft:air`, the id is unknown without the package) |
-| fail-capability | `SELFTEST=1` (inverts "a broken shell froze the run") | **FAIL** + `EXIT:1` — `e2e-selftest.log` (`SELFTEST: the frozen run did not advance`) |
-| log gate | `python3 ports/tools/check-e2e-logs.py industrialization_overdrive-e2e --strict` | logs=9 ok=9, 0 missing-exit, 0 bad-exit |
+| dependency, build refuses without the parent | `horizon-launcher native-build <bundle with only this package> --instance e2e --trust-native-code` | exit 1: `industrialization_overdrive requires missing mod modern_industrialization (…reason… https://…)` — `dependency-refusal.log` |
+| dependency, game refuses without the parent | the exported two-package game with `horizon-native-mods/modern_industrialization` and `libmodern_industrialization.so` removed, launched headless | exit 1: `Horizon: mod load refused: industrialization_overdrive requires missing mod modern_industrialization (…)` — `dependency-refusal-game.log` |
+| in-game game | `tools/build-two-mod.sh rebuild` | `Compiling modern_industrialization (1 of 2)` + `Compiling industrialization_overdrive (2 of 2)`, `native-0a875da-269df7c1…` → `~/.cache/horizon-e2e/0a875da/industrialization_overdrive-two-mod/` — `industrialization_overdrive-e2e/two-mod-build.log` |
+| in-game (modded) | `tools/e2e.sh` on that game | **PASS** + `EXIT:0`, legs A–J — `industrialization_overdrive-e2e/e2e-launcher-two-mod-full.log` |
+| in-game (control) | the same command with `GAME=$CONTROL_GAME` | **FAIL** + `EXIT:1` — `e2e-control.log` (`Unknown block type 'industrialization_overdrive:pyrolyse_oven'`) |
+| fail-capability (freeze, leg E) | `SELFTEST=1` | **FAIL** + `EXIT:1` — `e2e-selftest.log` (`SELFTEST: the frozen run did not advance`) |
+| fail-capability (overflow, leg I) | `SELFTEST=overflow` | **FAIL** + `EXIT:1` — `e2e-selftest-overflow.log` (`SELFTEST: expected the old code to consume the 32 logs; slot 0 is 'minecraft:oak_log x33'`) |
+| fail-capability (components, leg J) | `SELFTEST=component` | **FAIL** + `EXIT:1` — `e2e-selftest-component.log` (`SELFTEST: expected the rebuilt stack to read no component; got '… components [minecraft:custom_name]'`) |
+| log gate | `python3 ports/tools/check-e2e-logs.py industrialization_overdrive-e2e --strict` | logs=12 ok=12, 0 missing-exit, 0 bad-exit |
 | skills gate | `python3 ports/tools/check-skills.py --notes ports/industrialization_overdrive --strict` | PASS |
-| parent surface | `python3 ports/industrialization_overdrive/tools/parent_surface.py` | **9/33 present** (was 0/33), exit 1 — the 24 still absent are the other four families' ids plus three Java class surfaces this port implements itself — `parent-surface-matrix-slice1.log` |
+| parent surface | `python3 ports/industrialization_overdrive/tools/parent_surface.py` | **9/33 present** — the 24 still absent are the other four families' ids plus three Java class surfaces this port implements itself — `parent-surface-matrix-slice1.log` |
 
-## The in-game legs (transcript in the mirror log)
+## The in-game legs (transcript in the log; the new legs quoted in full)
 
 ```
-== A: the controller alone is unformed and names the 33 missing members ==
-  block(8,101,0) = industrialization_overdrive:pyrolyse_oven
-  ... formed false, missing 33, hatches 0 []
-== B: 17 bricks + 16 cupronickel coils + three hatches form the oven ==
-  shell(8,101,0) = 33 members (3 hatches)
-  ... formed true, missing 0, hatches 3 [bronze_item_input_hatch, lv_energy_input_hatch, bronze_item_output_hatch],
-      tier cupronickel (batch 8, x1), recipes own 1 + proxied 2
-== C: 4 logs + exactly 12,800 FE through the hatches make 5 charcoal ==
-  has(8,101,0) minecraft:oak_log x4: ok          (through the input hatch, the pump moved them)
-  set_energy(9,100,0) = 12800 FE
-  has(9,102,3) minecraft:charcoal x5: ok         (through the output hatch)
-  ... 0/32000 FE, progress 0/1000                (12,800 FE spent to the last FE)
-== D: 12,780 FE (2 EU short) makes NO charcoal ==
-  ... 0/32000 FE, progress 998/1000, active …charcoal_from_logs   (stalled one tick short)
-== E: a broken coil unforms the oven and freezes the run; a brick is not a coil ==
-  progress before the pause: 337, after 120 ticks: 337
-  block(9,101,1) = modern_industrialization:bronze_plated_bricks → formed false, missing 1
-  block(9,101,1) = modern_industrialization:cupronickel_coil → formed true, missing 0
-  has(9,102,3) minecraft:charcoal x5: ok          (the paused run finished, energy 0)
-== H: the kanthal tier — a 1.5 EU/t coke run paid by exactly 9,000 FE ==
-  ... formed true, missing 0, hatches 3 …, tier kanthal (batch 32, x0.75)
-  has(8,101,12) minecraft:coal x1: ok
-  set_energy(9,100,12) = 9000 FE
-  has(9,102,15) modern_industrialization:coke x1: ok
-  ... 0/32000 FE, progress 0/1000                (2 EU/t x 0.75 = 1.5 EU/t = 15 FE/t x 600)
-== F: the recipe kinds are read back by type — own 1 + proxied 2 ==
-  industrialization_overdrive:pyrolyse_oven: own 1 + proxied 2 (3 recipes)
-  modern_industrialization:coke_oven/coke: 1 x minecraft:coal -> 1 x modern_industrialization:coke, 2 EU/t, 600 ticks
-  industrialization_overdrive:pyrolyse_oven/charcoal_from_logs: 4 x #minecraft:logs_that_burn -> 5 x minecraft:charcoal, 8 EU/t, 160 ticks
-== G: the block is given, placed and read back; an unknown id is refused ==
-  give(pyrolyse_oven) = {"given":2,"ok":true}
-  give(no_such_item) = {"error":"unknown item industrialization_overdrive:no_such_item"}
-  block(3,101,2) after an unknown id = 'minecraft:air'
-PASS: the pyrolyse oven forms from the parent's blocks, runs the jar recipe through an energy hatch, and freezes on a broken shell
-EXIT:0
+== I: a batch the output cannot hold takes nothing and spends nothing ==
+  shell(8,101,18) = 33 members (3 hatches)
+  has(9,102,21) minecraft:charcoal x64: ok          (the output hatch is full)
+  controller slots: 0=minecraft:oak_log x1, 1=minecraft:charcoal x60
+  has(8,101,18) minecraft:oak_log x33: ok           (32 through the hatch merged into the one)
+  set_energy(9,100,18) = 25600 FE
+  oven(8 101 18) after 200 ticks: … 25600/32000 FE (2560 EU), progress 0/1000 … active none
+  controller slot 0 = minecraft:oak_log x33, slot 1 = minecraft:charcoal x60
+  has(9,102,21) minecraft:charcoal x64: ok          (nothing taken, nothing spent, nothing made)
+== J: a named stack pumped through a hatch keeps its component ==
+  shell(-6,101,0) = 33 members (3 hatches)
+  input hatch(-7,100,0) after the merge: []         (the pump already moved it)
+  controller slot 0: slot 0 at -6,101,0: minecraft:oak_log x4, damage 0, components [minecraft:custom_name]
+  empty(-7,100,0): ok
+  the component crossed the hatch intact
 ```
 
-## What the numbers prove
+The earlier legs A–H are unchanged: the controller alone is unformed (A), the 33-member shell forms
+and names its hatches and tier (B), 4 logs + 12,800 FE make 5 charcoal through the hatches (C), a
+2 EU-short buffer makes nothing (D), a broken coil freezes the run and the coil back resumes it (E),
+the parent's coke recipes are read by type `own 1 + proxied 2` (F), the block is given and placed
+and an unknown id refused (G), and the kanthal tier pays exactly 9,000 FE (H).
 
-- The **shell is the artefact's**: 33 members, `formed true, missing 0, hatches 3` on a shape of 17
-  bronze-plated bricks + 16 cupronickel coils + one `lv_energy_input_hatch` and two bronze item
-  hatches; `missing 33` with the controller alone; `missing 1` with one coil broken; still
-  `missing 1` with a **brick** where the coil belongs (the shell is block-specific per layer).
-- The **run is the jar's**: 4 oak logs (taken through the input hatch's capability, moved into the
-  run by the pump) and exactly **12,800 FE** (8 EU/t × 160 t × 10 FE/EU) through the **energy
-  hatch** produce **5 charcoal** in the output hatch, leaving the controller, the energy hatch and
-  both item hatches empty. No other path can produce that: the harness never touched the
-  controller.
-- The **short fill is a real differential**: 12,780 FE reaches `998/1000` and stalls with 0 FE and
-  no charcoal.
-- The **broken shell freezes the run**: progress does not move for 120 ticks while `formed false`,
-  and the same run finishes after the coil is put back — so the pause is a pause, not a cancel.
-- The **tier is the coil's**: the kanthal shell reads `batch 32, x0.75` and a coke recipe costs
-  exactly 9,000 FE (1.5 EU/t × 600 t) — the ×0.75 multiplier, not a rounded 2 EU/t.
-- The **proxied kind resolves across packages**: `recipes_of_type("modern_industrialization:coke_oven")`
-  answers the parent's two recipes inside *this* package, beside this package's own file read from
-  its own kind — `own 1 + proxied 2`.
+## Notes on the ladder
+
+- The packer adds a `Cargo.lock` to a package whose `horizon-mod.toml` declares `[dependencies]`
+  (measured: 21 entries without the table, 22 with). The launcher builds a dependent against the
+  **game's** lock (`--locked`) and never reads a mod's, and this crate has no registry dependency,
+  so the lock is stripped from each build before `cmp`; both stripped builds are byte-identical.
+- The launcher reuses a build whose mod trees are unchanged: the first `rebuild` after the version
+  bump compiled both mods, and a second one said *Up to date (no build needed)* — the trap the
+  brief names. No source edit followed between that build and the e2e runs.

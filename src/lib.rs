@@ -28,8 +28,9 @@ use mod_api::{
 
 use runtime::{
     CoilTier, FE_PER_EU, Hatch, OVEN_CAPACITY_FE, OVEN_ID, Oven, OvenRecipe, PROXIED_KIND,
-    RECIPE_KIND, ReadRecipe, RecipeInput, Saved, Slots, Status, builtin_recipes, hatch_offsets,
-    match_shape, merge_count, merge_recipes, move_energy_count, recipes_from, shell_relevant,
+    RECIPE_KIND, ReadRecipe, RecipeInput, Saved, Slots, Status, Target, builtin_recipes,
+    hatch_offsets, match_shape, merge_recipes, move_energy_count, recipes_from, shell_relevant,
+    transfer_count,
 };
 
 /// The block entity type's name, `industrialization_overdrive:pyrolyse_oven`: the same path as
@@ -106,13 +107,14 @@ impl Hooks for Mod {
         r.register_raw_recipe_serializer(RECIPE_KIND, RECIPE_KIND);
     }
 
-    /// `/industrialization_overdrive recipes|info`: the readout and the proxied table.
+    /// `/industrialization_overdrive recipes|info|stack`: the readout, the proxied table, and one
+    /// item slot of a block entity.
     ///
     /// The literal usage is registered **first**: at this pin the first usage of a command
     /// loses its argument nodes (`info <x:integer>…` first arrived with no arguments, and so did
     /// a later probe usage), so the usage without arguments takes that place. Recorded in
     /// `notes.md` as a pin finding; the parent's `modern_industrialization` registers its literal
-    /// usages first for the same reason.
+    /// usages first for the same reason. A command takes at most four usages at this pin.
     fn register_commands(&self, _host: &mut dyn ServerHost, event: &mut RegisterCommandsEvent<'_>) {
         event
             .commands
@@ -120,9 +122,12 @@ impl Hooks for Mod {
         event.commands.push(Command::new(
             "industrialization_overdrive info <x:integer> <y:integer> <z:integer>",
         ));
+        event.commands.push(Command::new(
+            "industrialization_overdrive stack <x:integer> <y:integer> <z:integer> <slot:integer>",
+        ));
     }
 
-    /// The two command bodies.
+    /// The three command bodies.
     fn run_mod_command(
         &self,
         host: &mut dyn ServerHost,
@@ -135,6 +140,10 @@ impl Hooks for Mod {
         match literals.get(1).map(String::as_str) {
             Some("info") => {
                 report(host, event.command);
+                Flow::Cancel
+            }
+            Some("stack") => {
+                report_stack(host, event.command);
                 Flow::Cancel
             }
             Some("recipes") => {
@@ -359,13 +368,16 @@ impl Slots for SlotsView<'_> {
     }
 
     fn take(&mut self, ing: &RecipeInput, amount: u32) -> u32 {
-        let (key, held) = match self.items.get(INPUT_SLOT).and_then(Option::as_ref) {
-            Some(stack) if self.matches(stack.item(), ing) => (stack.item(), stack.count()),
+        let taken = match self.items.get(INPUT_SLOT).and_then(Option::as_ref) {
+            Some(stack) if self.matches(stack.item(), ing) => stack.count().min(amount),
             _ => return 0,
         };
-        let taken = held.min(amount);
         if taken > 0 {
-            self.items[INPUT_SLOT] = ItemStack::new(key, held - taken);
+            // The remainder keeps the stack's component patch: a name, damage or enchantment
+            // belongs to the items that were not consumed.
+            self.items[INPUT_SLOT] = self.items[INPUT_SLOT]
+                .take()
+                .and_then(|stack| stack.shrink(taken));
         }
         taken
     }
@@ -400,10 +412,12 @@ impl Slots for SlotsView<'_> {
             }
             match self.items.get_mut(index).and_then(Option::as_mut) {
                 Some(stack) if stack.item() == key => {
-                    let held = stack.count();
-                    let fits = stack_size.saturating_sub(held).min(left);
-                    self.items[index] = ItemStack::new(key, held + fits);
-                    left -= fits;
+                    // Growing the stack keeps its component patch; rebuilding it from the id
+                    // would silently strip a name or an enchantment the slot already held.
+                    let fits = stack_size.saturating_sub(stack.count()).min(left);
+                    if stack.grow(fits).is_ok() {
+                        left -= fits;
+                    }
                 }
                 Some(_) => {}
                 None => {
@@ -735,6 +749,11 @@ fn pump_energy(
 
 /// Moves one stack between one item hatch and the controller's internal slots: an input hatch
 /// feeds the run's input slot, an output hatch drains the run's output slot.
+///
+/// The stacks themselves move: a split keeps the component patch on both halves, and a merge grows
+/// the stack the target already holds. A plain stack merges only into a stack of the same item
+/// *and* the same components, as a hopper does — rebuilding either side from its item id would
+/// drop a name, an enchantment or damage that the moved items carried.
 fn pump_item(
     host: &mut dyn ServerHost,
     transaction: &Transaction,
@@ -753,9 +772,8 @@ fn pump_item(
         from_slot: u32,
         to: BlockEntityRef,
         to_slot: u32,
-        item: ItemKey,
-        held: u32,
-        source_left: u32,
+        source: ItemStack,
+        target: Option<ItemStack>,
         moved: u32,
     }
     let plan = {
@@ -763,21 +781,16 @@ fn pump_item(
         let Some(source) = from.item_slot(base, from_slot).ok().flatten() else {
             return;
         };
-        let item = source.item();
-        let count = source.count();
         let target = to.item_slot(base, to_slot).ok().flatten();
-        let held = target.as_ref().map(ItemStack::count).unwrap_or(0);
-        let source_id = item.id(base);
-        let target_id = target
-            .as_ref()
-            .map(|stack| stack.item().id(base))
-            .unwrap_or_default();
-        let stack_size = base.max_stack_size(item).unwrap_or(runtime::STACK_SIZE);
-        let moved = merge_count(
-            (&source_id, count),
-            target.as_ref().map(|_| (target_id.as_str(), held)),
-            stack_size,
-        );
+        let stack_size = base
+            .max_stack_size(source.item())
+            .unwrap_or(runtime::STACK_SIZE);
+        let target_state = match &target {
+            None => Target::Empty,
+            Some(held) if held.is_stackable_with(&source) => Target::Mergeable(held.count()),
+            Some(_) => Target::Mismatched,
+        };
+        let moved = transfer_count(source.count(), target_state, stack_size);
         if moved == 0 {
             return;
         }
@@ -786,19 +799,24 @@ fn pump_item(
             from_slot,
             to,
             to_slot,
-            item,
-            held,
-            source_left: count - moved,
+            source,
+            target,
             moved,
         }
     };
-    let source_after = (plan.source_left > 0)
-        .then(|| ItemStack::new(plan.item, plan.source_left))
-        .flatten();
-    let target_after = ItemStack::new(plan.item, plan.held + plan.moved);
+    let split = plan.source.split(plan.moved);
+    let target_after = match plan.target {
+        Some(mut held) => {
+            if held.grow(plan.moved).is_err() {
+                return;
+            }
+            Some(held)
+        }
+        None => split.taken,
+    };
     let _ = plan
         .from
-        .set_item_slot(host, transaction, plan.from_slot, source_after);
+        .set_item_slot(host, transaction, plan.from_slot, split.remainder);
     let _ = plan
         .to
         .set_item_slot(host, transaction, plan.to_slot, target_after);
@@ -968,6 +986,62 @@ fn report(host: &mut dyn ServerHost, command: &CommandInvocation) {
             status.coil.batch(),
             cost_multiplier(status.coil),
         )
+    };
+    say(host, line);
+}
+
+/// `/industrialization_overdrive stack <pos> <slot>`: one item slot of a block entity as the
+/// harness reads it — the item, its count, its damage and the components the stack carries.
+///
+/// The item-slot capability is the one the pump uses, so this reads exactly what a transfer moves.
+/// A harness addition (upstream has a GUI instead): it exists so an in-game leg can assert that a
+/// named or enchanted stack survived a move, which `ctl container` (item id and count only) cannot
+/// show.
+fn report_stack(host: &mut dyn ServerHost, command: &CommandInvocation) {
+    let Some(pos) = block_pos(command) else {
+        say(
+            host,
+            "Usage: /industrialization_overdrive stack <x> <y> <z> <slot>",
+        );
+        return;
+    };
+    let Some(slot) = integer(command, "slot") else {
+        say(
+            host,
+            "Usage: /industrialization_overdrive stack <x> <y> <z> <slot>",
+        );
+        return;
+    };
+    let Some(entity) = entity_at(host, command, pos) else {
+        say(host, "No block entity there.");
+        return;
+    };
+    let line = {
+        let base: &dyn Host = host;
+        match entity.item_slot(base, u32::try_from(slot).unwrap_or(u32::MAX)) {
+            Err(_) => format!(
+                "slot {slot} at {},{},{}: not an item slot",
+                pos[0], pos[1], pos[2]
+            ),
+            Ok(None) => format!("slot {slot} at {},{},{}: empty", pos[0], pos[1], pos[2]),
+            Ok(Some(stack)) => {
+                let id = stack.item().id(base);
+                let count = stack.count();
+                let damage = stack.damage();
+                let components = stack.components().map_or_else(String::new, |patch| {
+                    patch
+                        .as_nbt()
+                        .keys()
+                        .map(|key| key.to_string_lossy())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                });
+                format!(
+                    "slot {slot} at {},{},{}: {id} x{count}, damage {damage}, components [{components}]",
+                    pos[0], pos[1], pos[2],
+                )
+            }
+        }
     };
     say(host, line);
 }

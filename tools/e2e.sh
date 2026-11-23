@@ -32,12 +32,20 @@
 #     with its 5 charcoal, still having spent its one 12,800 FE;
 #  F  `/industrialization_overdrive recipes` reads BOTH kinds back by type: `own 1 + proxied 2` —
 #     this package's own file and the parent's two coke-oven recipes — with their eu/duration;
-#  G  the block is placed and given and read back, and an unknown id is refused.
+#  G  the block is placed and given and read back, and an unknown id is refused;
+#  I  a batch the output slot cannot hold takes nothing: oven D's output hatch and controller
+#     output slot are filled (64 + 60 charcoal, room for 4), 33 logs sit in its input slot and
+#     25,600 FE in its energy hatch, and after 200 ticks NOTHING was taken and NO energy was
+#     spent — the batch is limited before the spend (the old code consumed the 32 logs, started 8
+#     batches and lost the product);
+#  J  a NAMED stack (`minecraft:custom_name`) merged into the input hatch is pumped into the
+#     controller with its component intact — `stack 8 101 -6 0` reads
+#     `components [minecraft:custom_name]` (the old rebuild from the item id read none).
 #
-# SELFTEST=1 inverts leg E's freeze assertion (the paused run must be seen to finish while the
-# shell is broken), so the fail-capability of this slice is its own. The control leg is the same
-# Nightly WITHOUT either package (`GAME=$CONTROL_GAME`), where the controller id is unknown and
-# the first `setblock` fails.
+# SELFTEST=1 (or `SELFTEST=freeze`) inverts leg E, `SELFTEST=overflow` inverts leg I and
+# `SELFTEST=component` inverts leg J, so each assertion is shown to be able to fail. The control leg
+# is the same Nightly WITHOUT either package (`GAME=$CONTROL_GAME`), where the controller id is
+# unknown and the first `setblock` fails.
 set -Eeuo pipefail
 export LC_ALL=C
 
@@ -64,6 +72,8 @@ MEMBERS=33              # 17 casing + 16 coil
 A_AT="8 101 0"          # oven A's controller
 B_AT="8 101 6"          # oven B's controller
 C_AT="8 101 12"         # oven C's controller (the kanthal tier)
+D_AT="8 101 18"         # oven D's controller (the full-output leg)
+E_AT="-6 101 0"         # oven E's controller (the named-stack leg)
 
 [ -x "$CTL" ] || { echo "missing horizon-ctl: $CTL (set CTL=)" >&2; exit 1; }
 if [ -z "$GAME" ]; then
@@ -117,6 +127,11 @@ launch() { # launch [WORLD]
 block_name() { ctl block "$1" "$2" "$3" | jq -r '.name // .block // empty'; }
 slots() { ctl container "$1" "$2" "$3" | jq -c '[.slots[] | select(. != null)]'; }
 slot_count() { ctl container "$1" "$2" "$3" | jq -r '.slots | length'; }
+# slot_item X Y Z SLOT: "item xN" for an occupied slot, "empty" otherwise.
+slot_item() {
+    ctl container "$1" "$2" "$3" \
+        | jq -r --argjson i "$4" '.slots[$i] | if . == null then "empty" else "\(.item) x\(.count)" end'
+}
 
 has() { # has X Y Z ITEM COUNT
     local got
@@ -198,6 +213,31 @@ progress_of() { sed -nE 's/.*progress ([0-9]+)\/1000.*/\1/p' <<<"$1"; }
 rate_of() { sed -nE 's/.*, ([0-9]+) FE\/t,.*/\1/p' <<<"$1"; }
 tier_of() { sed -nE 's/.*tier ([a-z]+) \(batch ([0-9]+), x[0-9.]+\).*/\1 \2/p' <<<"$1"; }
 recipes_of() { sed -nE 's/.*recipes own ([0-9]+) \+ proxied ([0-9]+).*/\1 \2/p' <<<"$1"; }
+
+# stack_at X Y Z SLOT: this port's item-slot readout, after a fresh reply (the line names the
+# slot and position, and the t-free command has no other uniqueness, so compare with the previous
+# line and wait for a new one).
+stack_at() { # stack_at X Y Z SLOT
+    local out line before
+    before=$(ctl messages 20 | jq -r '.chat[]' | grep -E "^slot $4 at $1,$2,$3:" | head -1 || true)
+    say "industrialization_overdrive stack $1 $2 $3 $4"
+    for _ in $(seq 1 25); do
+        ctl wait 4 >/dev/null
+        out=$(ctl messages 20)
+        line=$(jq -r '.chat[]' <<<"$out" | grep -E "^slot $4 at $1,$2,$3:|No block entity" | head -1 || true)
+        if [ -n "$line" ] && [ "$line" != "$before" ]; then
+            echo "$line"
+            return
+        fi
+    done
+    echo "NO-STACK $(jq -c '{chat,action_bar}' <<<"$out")"
+}
+
+# inverts LEG: whether this run inverts that leg's assertion (`SELFTEST=1` still means the freeze
+# leg, the first one that had a counterfactual).
+inverts() {
+    [ "$SELFTEST" = "$1" ] || { [ "$SELFTEST" = 1 ] && [ "$1" = "freeze" ]; }
+}
 
 # expect_oven X Y Z FORMED MISSING [HATCHES]
 expect_oven() {
@@ -371,7 +411,7 @@ leg_e() {
     ctl wait 120
     after=$(progress_of "$(info $A_AT)")
     echo "  progress before the pause: $before, after 120 ticks: $after"
-    if [ "$SELFTEST" = 1 ]; then
+    if inverts freeze; then
         # The counterfactual: a paused run must be seen to advance while the shell is broken.
         [ "$after" != "$before" ] || fail "SELFTEST: the frozen run did not advance (expected this failure)"
         echo "  SELFTEST: the run advanced while the shell was broken — as the inversion demands"
@@ -458,6 +498,86 @@ leg_g() {
         || fail "an unknown id was placed"
 }
 
+# The overflow leg: a full output hatch pins a charcoal slot in the controller, so the next batch's
+# product has room for 4 while one craft makes 5. The batch must be limited BEFORE the inputs and
+# the energy are spent; the old code took all 32 logs, ran 8 batches and dropped 36 of the 40
+# charcoal into a 4-room slot.
+leg_i() {
+    echo "== I: a batch the output cannot hold takes nothing and spends nothing =="
+    place $D_AT industrialization_overdrive:pyrolyse_oven
+    build_oven $D_AT "7 100 18" "9 102 21" "9 100 18" modern_industrialization:cupronickel_coil
+    expect_oven $D_AT true 0 3
+    # A full output hatch is what keeps the controller's own output slot from draining.
+    ctl container 9 102 21 minecraft:charcoal 64 >/dev/null
+    ctl wait 4
+    has 9 102 21 minecraft:charcoal 64
+    # Slot 0 takes the one log, so the next insert lands in slot 1: 60 charcoal, room for 4.
+    ctl container $D_AT minecraft:oak_log 1 >/dev/null
+    ctl wait 4
+    ctl container $D_AT minecraft:charcoal 60 >/dev/null
+    ctl wait 4
+    echo "  controller slots: 0=$(slot_item $D_AT 0), 1=$(slot_item $D_AT 1)"
+    # 32 logs through the input hatch; the pump merges them into the one already in slot 0.
+    ctl container 7 100 18 minecraft:oak_log 32 >/dev/null
+    ctl wait 6
+    has $D_AT minecraft:oak_log 33
+    set_energy 9 100 18 25600
+    ctl wait 200
+    local line energy progress logs charcoal
+    line=$(info $D_AT)
+    echo "  oven($D_AT) after 200 ticks: $line"
+    energy=$(energy_of "$line")
+    progress=$(progress_of "$line")
+    logs=$(slot_item $D_AT 0)
+    charcoal=$(slot_item $D_AT 1)
+    echo "  controller slot 0 = $logs, slot 1 = $charcoal; output hatch = $(slots 9 102 21)"
+    if inverts overflow; then
+        # The counterfactual: the old code took the 32 logs, started 8 batches and lost the product.
+        [ "$logs" = "minecraft:oak_log x1" ] \
+            || fail "SELFTEST: expected the old code to consume the 32 logs; slot 0 is '$logs' (expected this failure)"
+        [ "$progress" != "0" ] \
+            || fail "SELFTEST: expected the old code to have started a run; progress is $progress (expected this failure)"
+        echo "  SELFTEST: the batch was consumed before it could fit — as the inversion demands"
+    else
+        [ "$logs" = "minecraft:oak_log x33" ] \
+            || fail "the batch was limited before the spend: slot 0 must keep 33 logs, got '$logs'"
+        [ "$charcoal" = "minecraft:charcoal x60" ] \
+            || fail "the output slot must be untouched at 60 charcoal, got '$charcoal'"
+        [ "$energy" = "25600" ] \
+            || fail "no energy may be spent for a batch that cannot fit; buffer is $energy"
+        [ "$progress" = "0" ] || fail "no run may start; progress is $progress"
+        has 9 102 21 minecraft:charcoal 64
+    fi
+}
+
+# The component leg: a named stack merged into the input hatch must arrive in the controller with
+# its component. `stack` reads the same item-slot capability the pump moves through, so a rebuild
+# from the item id (the old pump) reads `components []`.
+leg_j() {
+    echo "== J: a named stack pumped through a hatch keeps its component =="
+    place $E_AT industrialization_overdrive:pyrolyse_oven
+    build_oven $E_AT "-7 100 0" "-5 102 3" "-5 100 0" modern_industrialization:cupronickel_coil
+    expect_oven $E_AT true 0 3
+    ctl command 'data merge block -7 100 0 {Items:[{Slot:0b,id:"minecraft:oak_log",count:4,components:{"minecraft:custom_name":"Pumped Logs"}}]}' >/dev/null
+    ctl wait 6
+    echo "  input hatch(-7,100,0) after the merge: $(slots -7 100 0)"
+    local line
+    line=$(stack_at $E_AT 0)
+    echo "  controller slot 0: $line"
+    if inverts component; then
+        grep -q "components \[\]" <<<"$line" \
+            || fail "SELFTEST: expected the rebuilt stack to read no component; got '$line' (expected this failure)"
+        echo "  SELFTEST: the component was lost on the way — as the inversion demands"
+    else
+        grep -q "minecraft:oak_log x4," <<<"$line" \
+            || fail "the named stack did not reach the controller: '$line'"
+        grep -q "components \[minecraft:custom_name\]" <<<"$line" \
+            || fail "the component was lost in the pump: '$line'"
+        has_none -7 100 0
+        echo "  the component crossed the hatch intact"
+    fi
+}
+
 legs() {
     arena
     leg_a
@@ -468,8 +588,10 @@ legs() {
     leg_h
     leg_f
     leg_g
+    leg_i
+    leg_j
 }
 
 launch
 legs
-echo "PASS: the pyrolyse oven forms from the parent's blocks, runs the jar recipe through an energy hatch, and freezes on a broken shell"
+echo "PASS: the pyrolyse oven forms from the parent's blocks, runs the jar recipe through an energy hatch, freezes on a broken shell, limits a batch to the output room and moves a named stack with its component"

@@ -503,14 +503,6 @@ pub struct OvenRecipe {
 }
 
 impl OvenRecipe {
-    /// Whether the input slots hold everything one craft needs.
-    #[must_use]
-    pub fn can_start(&self, slots: &dyn Slots) -> bool {
-        self.inputs
-            .iter()
-            .all(|(ing, amount)| slots.count(ing) >= *amount)
-    }
-
     /// How many crafts the slots can supply at once, at most `max` (the tier's batch size).
     #[must_use]
     pub fn batches_for(&self, slots: &dyn Slots, max: u32) -> u32 {
@@ -521,6 +513,45 @@ impl OvenRecipe {
                 batches.min(slots.count(ing) / amount)
             }
         })
+    }
+
+    /// What one `batches` run makes of each output item, one entry per distinct item.
+    #[must_use]
+    pub fn output_totals(&self, batches: u32) -> Vec<(&str, u32)> {
+        let mut totals: Vec<(&str, u32)> = Vec::with_capacity(self.outputs.len());
+        for (item, amount) in &self.outputs {
+            let made = amount.saturating_mul(batches);
+            match totals.iter_mut().find(|(held, _)| held == item) {
+                Some((_, total)) => *total = total.saturating_add(made),
+                None => totals.push((item.as_str(), made)),
+            }
+        }
+        totals
+    }
+
+    /// Whether the output slots can take everything a `batches` run makes.
+    ///
+    /// The tick spends the inputs and the energy only for a batch that passes this, so a batch
+    /// whose product the output slot cannot hold is never started (and a run that finished while
+    /// the output filled waits rather than dropping its product).
+    #[must_use]
+    pub fn outputs_fit(&self, slots: &dyn Slots, batches: u32) -> bool {
+        self.output_totals(batches)
+            .iter()
+            .all(|(item, amount)| slots.room(item, *amount) >= *amount)
+    }
+
+    /// The most crafts whose inputs the slots can supply *and* whose whole product they can hold,
+    /// at most `max`.
+    #[must_use]
+    pub fn batches_that_fit(&self, slots: &dyn Slots, max: u32) -> u32 {
+        let mut batches = self.batches_for(slots, max);
+        for (item, amount) in self.output_totals(1) {
+            if let Some(fits) = slots.room(item, u32::MAX).checked_div(amount) {
+                batches = batches.min(fits);
+            }
+        }
+        batches
     }
 
     /// Takes `batches` crafts' worth of every input.
@@ -1060,12 +1091,16 @@ impl Oven {
         }
     }
 
-    /// One server tick: start a run if the shell is whole and the inputs fit, spend the run's
-    /// EU out of the buffer, and finish it into the output slots.
+    /// One server tick: start a run if the shell is whole and the inputs *and* the output room
+    /// allow it, spend the run's EU out of the buffer, and finish it into the output slots.
     ///
     /// The cost is taken a whole FE at a time (a tick never spends a fraction of one), so a
     /// buffer that is short by less than a tick's bill stalls instead of overdrawing: 12,780 FE
     /// pays 159 ticks of an 8 EU/t run and leaves 2 EU unpaid.
+    ///
+    /// The batch is limited by the output room **before** the inputs are taken, and a run whose
+    /// product no longer fits when it finishes stays finished-but-waiting: the inputs and the
+    /// energy were already spent, so discarding the product would lose them for nothing.
     pub fn tick(&mut self, slots: &mut dyn Slots, recipes: &[OvenRecipe]) -> Tick {
         if !self.formed {
             return Tick::default();
@@ -1087,13 +1122,12 @@ impl Oven {
         let mut started = None;
         if self.active.is_none()
             && self.energy > 0
-            && let Some(found) = recipes
-                .iter()
-                .find(|recipe| recipe.can_start(slots))
-                .and_then(|recipe| {
-                    let batches = recipe.batches_for(slots, self.coil.batch());
-                    (batches > 0).then_some((recipe, batches))
-                })
+            && let Some(found) = recipes.iter().find_map(|recipe| {
+                // A row whose whole product cannot fit is skipped, so it cannot block a later row
+                // that would fit; `batches_that_fit` also covers the input supply (`can_start`).
+                let batches = recipe.batches_that_fit(slots, self.coil.batch());
+                (batches > 0).then_some((recipe, batches))
+            })
         {
             let (recipe, batches) = found;
             recipe.take_inputs(slots, batches);
@@ -1123,18 +1157,23 @@ impl Oven {
         let mut completed_at = 0;
         if self.run_milli_fe > 0 && self.used_milli_fe >= self.run_milli_fe {
             let batches = self.batches.max(1);
-            if let Some(recipe) = recipes.iter().find(|held| held.id == active) {
-                for (item, amount) in &recipe.outputs {
-                    slots.put(item, amount.saturating_mul(batches));
+            if let Some(recipe) = recipes.iter().find(|held| held.id == active)
+                && recipe.outputs_fit(slots, batches)
+            {
+                for (item, amount) in recipe.output_totals(batches) {
+                    let left = slots.put(item, amount);
+                    // The room check above precedes this write, so everything fits: a leftover
+                    // here would be a `Slots` implementation disagreeing with its own `room`.
+                    debug_assert_eq!(left, 0, "the output room check precedes the put");
                 }
+                crafted = Some(active);
+                completed_at = batches;
+                self.active = None;
+                self.used_milli_fe = 0;
+                self.run_milli_fe = 0;
+                self.per_tick_milli_fe = 0;
+                self.batches = 0;
             }
-            crafted = Some(active);
-            completed_at = batches;
-            self.active = None;
-            self.used_milli_fe = 0;
-            self.run_milli_fe = 0;
-            self.per_tick_milli_fe = 0;
-            self.batches = 0;
         }
         Tick {
             active: taken > 0 || started.is_some(),
@@ -1147,16 +1186,29 @@ impl Oven {
     }
 }
 
-/// How many of `source` a move lifts into `target`: a whole stack into an empty slot, the free
-/// room into a stack of the same item, nothing into another item or a full slot.
+/// How many items a move lifts out of `count`: a whole stack into an empty slot, the free room
+/// into a stack that can merge, nothing into another item or one whose components differ.
+///
+/// The decision is separate from the move so it can be tested without a game: only the glue knows
+/// an [`ItemStack`]'s components, and it reports what the target holds through [`Target`].
 #[must_use]
-pub fn merge_count(source: (&str, u32), target: Option<(&str, u32)>, stack_size: u32) -> u32 {
-    let (item, count) = source;
+pub fn transfer_count(count: u32, target: Target, stack_size: u32) -> u32 {
     match target {
-        Some((held, amount)) if held == item => stack_size.saturating_sub(amount).min(count),
-        Some(_) => 0,
-        None => stack_size.min(count),
+        Target::Empty => count.min(stack_size),
+        Target::Mergeable(held) => stack_size.saturating_sub(held).min(count),
+        Target::Mismatched => 0,
     }
+}
+
+/// What a move's destination slot holds, as the merge decision needs it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// Nothing: a whole stack fits, up to the item's stack size.
+    Empty,
+    /// A stack of the same item whose component patch matches, holding this many.
+    Mergeable(u32),
+    /// Another item, or the same one with a different component patch: nothing merges.
+    Mismatched,
 }
 
 /// How much energy a move lifts from one buffer into another: what the source holds, what the
@@ -1240,11 +1292,28 @@ mod tests {
             }
         }
 
+        fn with_output(input: &str, count: u32, output: &str, made: u32) -> Self {
+            Self {
+                input: Some((input.to_owned(), count)),
+                output: Some((output.to_owned(), made)),
+            }
+        }
+
         fn has(&self, item: &str) -> u32 {
             match &self.output {
                 Some((held, count)) if held == item => *count,
                 _ => 0,
             }
+        }
+
+        /// Fills the output slot with `made` of `item`, as a hopper or a player would.
+        fn fill_output(&mut self, item: &str, made: u32) {
+            self.output = Some((item.to_owned(), made));
+        }
+
+        /// Empties the output slot, as the output hatch does when it drains it.
+        fn drain_output(&mut self) {
+            self.output = None;
         }
     }
 
@@ -1767,6 +1836,133 @@ mod tests {
     }
 
     #[test]
+    fn a_run_whose_output_cannot_hold_the_batch_starts_nothing_and_spends_nothing() {
+        let recipes = builtin_recipes();
+        let mut oven = Oven::new();
+        oven.formed = true;
+        oven.energy = 32_000;
+        // The output slot holds 60 charcoal: room for 4, while one craft makes 5.
+        let mut bag = Bag::with_output("minecraft:oak_log", 32, "minecraft:charcoal", 60);
+        let started = oven.tick(&mut bag, &recipes);
+        assert_eq!(
+            started.batches, 0,
+            "a craft whose whole product cannot fit must not start"
+        );
+        assert_eq!(
+            bag.count(&RecipeInput::tag(LOGS)),
+            32,
+            "the inputs stay in the slot: the batch is limited before anything is spent"
+        );
+        assert_eq!(bag.has("minecraft:charcoal"), 60, "the output is untouched");
+        assert_eq!(oven.energy, 32_000, "no energy is spent");
+        assert_eq!(oven.active, None);
+    }
+
+    #[test]
+    fn a_batch_is_limited_by_the_output_room_before_the_inputs_are_spent() {
+        let recipes = builtin_recipes();
+        let mut oven = Oven::new();
+        oven.formed = true;
+        oven.energy = 32_000;
+        // Room for 14 charcoal: two of the eight cupronickel batches fit, three do not.
+        let mut bag = Bag::with_output("minecraft:oak_log", 32, "minecraft:charcoal", 50);
+        let started = oven.tick(&mut bag, &recipes);
+        assert_eq!(
+            started.batches, 2,
+            "only the crafts whose product fits start"
+        );
+        assert_eq!(
+            bag.count(&RecipeInput::tag(LOGS)),
+            24,
+            "2 batches x 4 logs are taken, the other 24 logs stay"
+        );
+        for _ in 0..200 {
+            oven.tick(&mut bag, &recipes);
+        }
+        assert_eq!(
+            bag.has("minecraft:charcoal"),
+            60,
+            "2 x 5 charcoal, all of it"
+        );
+        assert_eq!(
+            oven.energy,
+            32_000 - 25_600,
+            "2 x 12,800 FE were spent, not the 8-batch 102,400"
+        );
+        assert_eq!(oven.active, None);
+    }
+
+    #[test]
+    fn a_run_whose_output_filled_mid_craft_waits_rather_than_losing_its_product() {
+        let recipes = builtin_recipes();
+        let mut oven = Oven::new();
+        oven.formed = true;
+        oven.energy = 12_800;
+        let mut bag = Bag::with_input("minecraft:oak_log", 4);
+        for _ in 0..100 {
+            oven.tick(&mut bag, &recipes);
+        }
+        // Something filled the output slot while the run was spending: 62 charcoal leave room
+        // for 2, and this run makes 5.
+        bag.fill_output("minecraft:charcoal", 62);
+        let mut ticked = Tick::default();
+        for _ in 0..100 {
+            ticked = oven.tick(&mut bag, &recipes);
+        }
+        assert_eq!(bag.has("minecraft:charcoal"), 62, "nothing is forced in");
+        assert_eq!(ticked.crafted, None, "the product is not reported as made");
+        assert_eq!(
+            oven.active.as_deref(),
+            Some(OWN_RECIPE_ID),
+            "the finished run waits for room instead of being discarded"
+        );
+        assert_eq!(
+            oven.energy, 0,
+            "a finished run spends nothing more while it waits"
+        );
+        // The output hatch drains it; the next tick completes the run.
+        bag.drain_output();
+        let done = oven.tick(&mut bag, &recipes);
+        assert_eq!(done.crafted.as_deref(), Some(OWN_RECIPE_ID));
+        assert_eq!(
+            bag.has("minecraft:charcoal"),
+            5,
+            "the product is made in full"
+        );
+        assert_eq!(oven.active, None);
+    }
+
+    #[test]
+    fn a_recipe_whose_product_cannot_fit_does_not_block_one_that_can() {
+        // The output holds 62 charcoal: room for 2. The first row makes 5 a craft, the second 1.
+        let big = OvenRecipe {
+            id: "test:big".to_owned(),
+            inputs: vec![(RecipeInput::tag(LOGS), 4)],
+            outputs: vec![("minecraft:charcoal".to_owned(), 5)],
+            eu: 8,
+            duration: 160,
+        };
+        let small = OvenRecipe {
+            id: "test:small".to_owned(),
+            inputs: vec![(RecipeInput::tag(LOGS), 4)],
+            outputs: vec![("minecraft:charcoal".to_owned(), 1)],
+            eu: 8,
+            duration: 160,
+        };
+        let recipes = vec![big, small];
+        let mut oven = Oven::new();
+        oven.formed = true;
+        oven.energy = 12_800;
+        let mut bag = Bag::with_output("minecraft:oak_log", 4, "minecraft:charcoal", 62);
+        let started = oven.tick(&mut bag, &recipes);
+        assert_eq!(
+            started.batches, 1,
+            "the row whose product fits starts, not the first row that merely has inputs"
+        );
+        assert_eq!(oven.active.as_deref(), Some("test:small"));
+    }
+
+    #[test]
     fn a_half_finished_run_resumes_from_the_saved_state() {
         let recipes = builtin_recipes();
         let mut oven = Oven::new();
@@ -1881,12 +2077,20 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn a_move_lifts_a_whole_stack_into_an_empty_slot_or_the_room_of_a_same_item() {
-        assert_eq!(merge_count(("a", 64), None, 64), 64);
-        assert_eq!(merge_count(("a", 10), None, 64), 10);
-        assert_eq!(merge_count(("a", 64), Some(("a", 60)), 64), 4);
-        assert_eq!(merge_count(("a", 64), Some(("b", 0)), 64), 0);
-        assert_eq!(merge_count(("a", 64), Some(("a", 64)), 64), 0);
+    fn a_move_lifts_a_whole_stack_into_an_empty_slot_and_only_merges_matching_components() {
+        assert_eq!(transfer_count(64, Target::Empty, 64), 64);
+        assert_eq!(transfer_count(10, Target::Empty, 64), 10);
+        assert_eq!(
+            transfer_count(64, Target::Mergeable(60), 64),
+            4,
+            "the free room of a stack that can take it"
+        );
+        assert_eq!(
+            transfer_count(64, Target::Mismatched, 64),
+            0,
+            "another item, or one whose components differ, takes nothing"
+        );
+        assert_eq!(transfer_count(64, Target::Mergeable(64), 64), 0);
     }
 
     #[test]

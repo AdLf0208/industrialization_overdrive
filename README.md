@@ -3,9 +3,10 @@
 A Horizon 26.3 port of [Industrialization Overdrive](https://github.com/WhitePhant0m/Industrialization-Overdrive)
 1.14.0 by WhitePhant0m (MIT). This package ships the mod's core machine, the **Pyrolyse Oven**.
 
-**Requires `modern_industrialization`** (the campaign's port, 0.2.3 or newer): the oven is built
-out of that mod's `bronze_plated_bricks`, its coils and its hatches, exactly as upstream is built
-out of the parent's blocks.
+**Requires `modern_industrialization`** (the campaign's port, 0.2.3 or newer; the package declares
+it in `horizon-mod.toml`, so a game without the parent refuses to load it by name): the oven is
+built out of that mod's `bronze_plated_bricks`, its coils and its hatches, exactly as upstream is
+built out of the parent's blocks.
 
 ## The Pyrolyse Oven
 
@@ -23,7 +24,10 @@ The coil decides the machine's tier:
 
 It runs **every coke-oven recipe** for the same inputs as a coke oven, plus its own
 **4 × any burning log → 5 × charcoal** at 8 EU/t for 160 ticks (20 seconds). Energy comes from an
-energy input hatch in the shell; items go in and out through item hatches.
+energy input hatch in the shell; items go in and out through item hatches, and a moved stack keeps
+its name, damage and enchantments. A batch the output slot cannot hold is not started (its inputs
+and energy stay where they are), and a run that finishes when the output has filled waits for room
+instead of discarding its product.
 
 The ore-processing by-product (creosote) is **not** produced yet: Horizon cannot store another
 mod's fluid in a block-entity tank at this version, so that output is dropped. The oven has no
@@ -36,8 +40,9 @@ does not ship yet — so in survival you cannot build it for now.
 |---|---|
 | `/industrialization_overdrive info <x> <y> <z>` | the oven's buffer, run progress, rate, `formed`, how many members are missing, the hatch layout, the tier and how many recipes it runs |
 | `/industrialization_overdrive recipes` | the recipe table it runs: its own recipe and the parent's coke recipes read by type |
+| `/industrialization_overdrive stack <x> <y> <z> <slot>` | one item slot of a block entity: id, count, damage and the components the stack carries |
 
-Both are read-only diagnostics (upstream has a GUI instead).
+All three are read-only diagnostics (upstream has a GUI instead).
 
 ## Licence
 
