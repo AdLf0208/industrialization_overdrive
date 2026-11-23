@@ -28,9 +28,9 @@ use mod_api::{
 
 use runtime::{
     CoilTier, FE_PER_EU, Hatch, OVEN_CAPACITY_FE, OVEN_ID, Oven, OvenRecipe, PROXIED_KIND,
-    RECIPE_KIND, ReadRecipe, RecipeInput, Saved, Slots, Status, Target, builtin_recipes,
-    hatch_offsets, match_shape, merge_recipes, move_energy_count, recipes_from, shell_relevant,
-    transfer_count,
+    RECIPE_KIND, ReadRecipe, RecipeInput, Saved, SlotRead, Slots, Status, Target, WriteOutcome,
+    builtin_recipes, hatch_offsets, match_shape, merge_recipes, move_energy_count, recipes_from,
+    shell_relevant, stores_all, transfer_count,
 };
 
 /// The block entity type's name, `industrialization_overdrive:pyrolyse_oven`: the same path as
@@ -107,8 +107,12 @@ impl Hooks for Mod {
         r.register_raw_recipe_serializer(RECIPE_KIND, RECIPE_KIND);
     }
 
-    /// `/industrialization_overdrive recipes|info|stack`: the readout, the proxied table, and one
-    /// item slot of a block entity.
+    /// `/industrialization_overdrive recipes|info`: the readout and the proxied table.
+    ///
+    /// Both read only **this package's own** state — the controller's saved keys and the recipe
+    /// table it runs. Nothing here reads another holder's inventory: a release must not ship an
+    /// inventory diagnostic, and an operator can already read a block entity with vanilla's
+    /// `/data get block`.
     ///
     /// The literal usage is registered **first**: at this pin the first usage of a command
     /// loses its argument nodes (`info <x:integer>…` first arrived with no arguments, and so did
@@ -122,12 +126,9 @@ impl Hooks for Mod {
         event.commands.push(Command::new(
             "industrialization_overdrive info <x:integer> <y:integer> <z:integer>",
         ));
-        event.commands.push(Command::new(
-            "industrialization_overdrive stack <x:integer> <y:integer> <z:integer> <slot:integer>",
-        ));
     }
 
-    /// The three command bodies.
+    /// The two command bodies.
     fn run_mod_command(
         &self,
         host: &mut dyn ServerHost,
@@ -140,10 +141,6 @@ impl Hooks for Mod {
         match literals.get(1).map(String::as_str) {
             Some("info") => {
                 report(host, event.command);
-                Flow::Cancel
-            }
-            Some("stack") => {
-                report_stack(host, event.command);
                 Flow::Cancel
             }
             Some("recipes") => {
@@ -429,6 +426,23 @@ impl Slots for SlotsView<'_> {
         }
         left
     }
+
+    fn room_all(&self, totals: &[(&str, u32)]) -> bool {
+        // Resolve every result to its key first: an item the world does not know can never be
+        // stored, so the craft is refused rather than started and dropped.
+        let mut wanted = Vec::with_capacity(totals.len());
+        for (item, amount) in totals {
+            let Some(key) = self.key(item) else {
+                return false;
+            };
+            wanted.push((key, *amount));
+        }
+        let slots: Vec<Option<(ItemKey, u32)>> = self.items[OUTPUT_SLOT..]
+            .iter()
+            .map(|slot| slot.as_ref().map(|stack| (stack.item(), stack.count())))
+            .collect();
+        stores_all(&slots, &wanted, |key| self.stack_size(key))
+    }
 }
 
 /// Whether `item` is in the server's merged item tag `tag`; an unknown tag answers false.
@@ -682,6 +696,10 @@ fn pump_hatches(host: &mut dyn ServerHost, level: LevelRef, pos: [i32; 3]) -> bo
     }
     let offsets = hatch_offsets();
     let seal = host.transaction_open();
+    // A move writes both of its sides inside this one transaction. A refused read or a refused
+    // write aborts the whole tick's pump, so no hatch is left half-moved: a committed source with
+    // a refused destination is exactly how a stack disappears.
+    let mut committed = true;
     {
         let transaction = seal.transaction();
         for (index, kind) in kinds.iter().enumerate() {
@@ -695,16 +713,20 @@ fn pump_hatches(host: &mut dyn ServerHost, level: LevelRef, pos: [i32; 3]) -> bo
             let Some(hatch) = host.block_entity(level, hatch_pos) else {
                 continue;
             };
-            match kind {
+            let moved = match kind {
                 Hatch::ItemInput | Hatch::ItemOutput => {
-                    pump_item(host, transaction, controller, hatch, kind);
+                    pump_item(host, transaction, controller, hatch, kind)
                 }
                 Hatch::EnergyInput(_) => pump_energy(host, controller, hatch, kind),
-                Hatch::FluidInput | Hatch::FluidOutput => {}
+                Hatch::FluidInput | Hatch::FluidOutput => true,
+            };
+            if !moved {
+                committed = false;
+                break;
             }
         }
     }
-    host.transaction_close(&seal, true);
+    host.transaction_close(&seal, committed);
     true
 }
 
@@ -712,21 +734,28 @@ fn pump_hatches(host: &mut dyn ServerHost, level: LevelRef, pos: [i32; 3]) -> bo
 /// hatch fills the controller. Upstream's electric multiblock draws straight out of the hatches'
 /// `EnergyComponent`s; this port's controller keeps the run's buffer itself, so the same energy is
 /// moved into it here, through the saved `energy` key the declared capability reads.
+///
+/// Answers whether the move may be kept. The hatch's debit and the controller's credit are one
+/// move: keeping the debit of a refused credit destroys the energy, and keeping the credit of a
+/// refused debit creates it, so anything but two real changes reports `false` and the caller
+/// aborts the tick's transaction.
 fn pump_energy(
     host: &mut dyn ServerHost,
     controller: BlockEntityRef,
     hatch: BlockEntityRef,
     kind: Hatch,
-) {
+) -> bool {
     let capacity = kind.capacity_fe();
     if capacity == 0 {
-        return;
+        return true;
     }
     let (hatch_energy, controller_energy) = {
         let base: &dyn Host = &*host;
         let (Some(hatch_nbt), Some(controller_nbt)) = (hatch.data(base), controller.data(base))
         else {
-            return;
+            // An entity whose saved data cannot be read is not an empty buffer: no plan can be
+            // made from a missing answer.
+            return false;
         };
         (
             be_int(&hatch_nbt, "energy").clamp(0, capacity),
@@ -735,16 +764,17 @@ fn pump_energy(
     };
     let moved = move_energy_count(hatch_energy, controller_energy, OVEN_CAPACITY_FE, i32::MAX);
     if moved <= 0 {
-        return;
+        return true;
     }
     // Only the `energy` key is merged, so the hatch's or the controller's other keys (the run,
     // `formed`, the hatch layout) stay as they are.
     let mut source = Compound::new();
     source.insert("energy".into(), Tag::Int(hatch_energy - moved));
-    let _ = hatch.merge_data(host, source);
+    let debit = WriteOutcome::of(hatch.merge_data(host, source));
     let mut target = Compound::new();
     target.insert("energy".into(), Tag::Int(controller_energy + moved));
-    let _ = controller.merge_data(host, target);
+    let credit = WriteOutcome::of(controller.merge_data(host, target));
+    debit.both(credit)
 }
 
 /// Moves one stack between one item hatch and the controller's internal slots: an input hatch
@@ -754,17 +784,23 @@ fn pump_energy(
 /// the stack the target already holds. A plain stack merges only into a stack of the same item
 /// *and* the same components, as a hopper does — rebuilding either side from its item id would
 /// drop a name, an enchantment or damage that the moved items carried.
+///
+/// The move is sized by the stack's **effective** limit — its own `minecraft:max_stack_size`
+/// override when it carries one, else the item's registered limit — because that is the number the
+/// game's write boundary enforces; sizing by the registered limit alone asks for a count the write
+/// then refuses. Answers whether the move may be kept: a refused read (never taken for an empty
+/// slot), an unknown limit or a refused write is `false`, and the caller aborts the transaction.
 fn pump_item(
     host: &mut dyn ServerHost,
     transaction: &Transaction,
     controller: BlockEntityRef,
     hatch: BlockEntityRef,
     kind: Hatch,
-) {
+) -> bool {
     let (from, from_slot, to, to_slot) = match kind {
         Hatch::ItemInput => (hatch, 0, controller, INPUT_SLOT_ID),
         Hatch::ItemOutput => (controller, OUTPUT_SLOT_ID, hatch, 0),
-        _ => return,
+        _ => return true,
     };
     // Plan under a shared borrow; the writes need the host mutably.
     struct Move {
@@ -778,13 +814,21 @@ fn pump_item(
     }
     let plan = {
         let base: &dyn Host = &*host;
-        let Some(source) = from.item_slot(base, from_slot).ok().flatten() else {
-            return;
+        let source = match SlotRead::of(from.item_slot(base, from_slot)) {
+            SlotRead::Holds(source) => source,
+            // Nothing to move is a legitimate no-op, not a failure.
+            SlotRead::Empty => return true,
+            SlotRead::Failed => return false,
         };
-        let target = to.item_slot(base, to_slot).ok().flatten();
-        let stack_size = base
-            .max_stack_size(source.item())
-            .unwrap_or(runtime::STACK_SIZE);
+        let target = match SlotRead::of(to.item_slot(base, to_slot)) {
+            SlotRead::Holds(held) => Some(held),
+            SlotRead::Empty => None,
+            SlotRead::Failed => return false,
+        };
+        let Some(stack_size) = effective_stack_size(base, &source) else {
+            // No known limit: the write boundary's answer would be a guess, so no move is planned.
+            return false;
+        };
         let target_state = match &target {
             None => Target::Empty,
             Some(held) if held.is_stackable_with(&source) => Target::Mergeable(held.count()),
@@ -792,7 +836,7 @@ fn pump_item(
         };
         let moved = transfer_count(source.count(), target_state, stack_size);
         if moved == 0 {
-            return;
+            return true;
         }
         Move {
             from,
@@ -808,20 +852,54 @@ fn pump_item(
     let target_after = match plan.target {
         Some(mut held) => {
             if held.grow(plan.moved).is_err() {
-                return;
+                return false;
             }
             Some(held)
         }
         None => split.taken,
     };
-    let _ = plan
-        .from
-        .set_item_slot(host, transaction, plan.from_slot, split.remainder);
-    let _ = plan
-        .to
-        .set_item_slot(host, transaction, plan.to_slot, target_after);
+    let took = WriteOutcome::of(plan.from.set_item_slot(
+        host,
+        transaction,
+        plan.from_slot,
+        split.remainder,
+    ));
+    let put =
+        WriteOutcome::of(
+            plan.to
+                .set_item_slot(host, transaction, plan.to_slot, target_after),
+        );
+    if !took.both(put) {
+        return false;
+    }
     let _ = plan.from.set_changed(host);
     let _ = plan.to.set_changed(host);
+    true
+}
+
+/// The most of `stack` one slot holds: its own `minecraft:max_stack_size` override when it carries
+/// one, an explicit removal being vanilla's limit of one, else the item's registered limit.
+///
+/// `None` when neither answers: the pump then aborts instead of asking the write boundary for a
+/// count it has not been told is allowed.
+fn effective_stack_size(host: &dyn Host, stack: &ItemStack) -> Option<u32> {
+    if let Some(components) = stack.components() {
+        let patch = components.as_nbt();
+        match patch.get(&"minecraft:max_stack_size".into()) {
+            Some(Tag::Int(limit)) => {
+                return u32::try_from(*limit).ok().filter(|limit| *limit > 0);
+            }
+            Some(_) => return None,
+            None => {
+                if patch.get(&"!minecraft:max_stack_size".into()).is_some_and(
+                    |removed| matches!(removed, Tag::Compound(empty) if empty.is_empty()),
+                ) {
+                    return Some(1);
+                }
+            }
+        }
+    }
+    host.max_stack_size(stack.item())
 }
 
 /// The block id at `pos` in a read-only level (the `block_changed` view).
@@ -986,62 +1064,6 @@ fn report(host: &mut dyn ServerHost, command: &CommandInvocation) {
             status.coil.batch(),
             cost_multiplier(status.coil),
         )
-    };
-    say(host, line);
-}
-
-/// `/industrialization_overdrive stack <pos> <slot>`: one item slot of a block entity as the
-/// harness reads it — the item, its count, its damage and the components the stack carries.
-///
-/// The item-slot capability is the one the pump uses, so this reads exactly what a transfer moves.
-/// A harness addition (upstream has a GUI instead): it exists so an in-game leg can assert that a
-/// named or enchanted stack survived a move, which `ctl container` (item id and count only) cannot
-/// show.
-fn report_stack(host: &mut dyn ServerHost, command: &CommandInvocation) {
-    let Some(pos) = block_pos(command) else {
-        say(
-            host,
-            "Usage: /industrialization_overdrive stack <x> <y> <z> <slot>",
-        );
-        return;
-    };
-    let Some(slot) = integer(command, "slot") else {
-        say(
-            host,
-            "Usage: /industrialization_overdrive stack <x> <y> <z> <slot>",
-        );
-        return;
-    };
-    let Some(entity) = entity_at(host, command, pos) else {
-        say(host, "No block entity there.");
-        return;
-    };
-    let line = {
-        let base: &dyn Host = host;
-        match entity.item_slot(base, u32::try_from(slot).unwrap_or(u32::MAX)) {
-            Err(_) => format!(
-                "slot {slot} at {},{},{}: not an item slot",
-                pos[0], pos[1], pos[2]
-            ),
-            Ok(None) => format!("slot {slot} at {},{},{}: empty", pos[0], pos[1], pos[2]),
-            Ok(Some(stack)) => {
-                let id = stack.item().id(base);
-                let count = stack.count();
-                let damage = stack.damage();
-                let components = stack.components().map_or_else(String::new, |patch| {
-                    patch
-                        .as_nbt()
-                        .keys()
-                        .map(|key| key.to_string_lossy())
-                        .collect::<Vec<_>>()
-                        .join(",")
-                });
-                format!(
-                    "slot {slot} at {},{},{}: {id} x{count}, damage {damage}, components [{components}]",
-                    pos[0], pos[1], pos[2],
-                )
-            }
-        }
     };
     say(host, line);
 }

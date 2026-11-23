@@ -39,13 +39,24 @@
 #     spent — the batch is limited before the spend (the old code consumed the 32 logs, started 8
 #     batches and lost the product);
 #  J  a NAMED stack (`minecraft:custom_name`) merged into the input hatch is pumped into the
-#     controller with its component intact — `stack 8 101 -6 0` reads
-#     `components [minecraft:custom_name]` (the old rebuild from the item id read none).
+#     controller with its component intact — vanilla's `/data get block -6 101 0 Items` reads
+#     `minecraft:custom_name: "Pumped Logs"` (the old rebuild from the item id read none, and the
+#     release carries no item-slot command of its own: vanilla's read is the harness's);
+#  K  a hatch move is sized by the stack's **effective** limit: 64 cobblestone carrying
+#     `minecraft:max_stack_size:16` move 16 into the controller and leave 48 in the hatch, with the
+#     component on both sides — 64 items, none destroyed. (The old pump sized by the item's
+#     registered 64, asked for a 64-count write the limit refuses, ignored the refusal and lost the
+#     whole stack: `SELFTEST=limit` inverts that.)
+#  L  a recipe with **two distinct results** is refused until its whole result fits: a data pack's
+#     coke-oven row (bamboo -> charcoal AND coke) into an empty output slot starts nothing, takes
+#     no input and spends no energy; the same row rewritten with one result runs and pays its
+#     1,600 FE (`SELFTEST=outputs` inverts the refusal).
 #
-# SELFTEST=1 (or `SELFTEST=freeze`) inverts leg E, `SELFTEST=overflow` inverts leg I and
-# `SELFTEST=component` inverts leg J, so each assertion is shown to be able to fail. The control leg
-# is the same Nightly WITHOUT either package (`GAME=$CONTROL_GAME`), where the controller id is
-# unknown and the first `setblock` fails.
+# SELFTEST=1 (or `SELFTEST=freeze`) inverts leg E, `SELFTEST=overflow` inverts leg I,
+# `SELFTEST=component` inverts leg J, `SELFTEST=limit` inverts leg K and `SELFTEST=outputs` inverts
+# leg L, so each assertion is shown to be able to fail. The control leg is the same Nightly WITHOUT
+# either package (`GAME=$CONTROL_GAME`), where the controller id is unknown and the first `setblock`
+# fails.
 set -Eeuo pipefail
 export LC_ALL=C
 
@@ -74,6 +85,8 @@ B_AT="8 101 6"          # oven B's controller
 C_AT="8 101 12"         # oven C's controller (the kanthal tier)
 D_AT="8 101 18"         # oven D's controller (the full-output leg)
 E_AT="-6 101 0"         # oven E's controller (the named-stack leg)
+F_AT="-6 101 6"         # oven F's controller (the effective-limit leg)
+G_AT="-6 101 12"        # oven G's controller (the two-result leg)
 
 [ -x "$CTL" ] || { echo "missing horizon-ctl: $CTL (set CTL=)" >&2; exit 1; }
 if [ -z "$GAME" ]; then
@@ -180,9 +193,12 @@ place() { # place X Y Z ID
 # feed_item CONTROLLER IN_POS ITEM COUNT ENERGY_POS AMOUNT: one stack into the input hatch
 # (the pump moves it into the run), then AMOUNT FE into the energy hatch.
 feed_item() { # feed_item CONTROLLER IN_POS ITEM COUNT ENERGY_POS AMOUNT
-    local ix iy iz
+    local ix iy iz reply
     read -r ix iy iz <<<"$2"
-    ctl container "$ix" "$iy" "$iz" "$3" "$4" >/dev/null
+    if ! reply=$(ctl container "$ix" "$iy" "$iz" "$3" "$4" 2>&1); then
+        fail "the input hatch at $ix,$iy,$iz refused $4 x $3: $reply"
+    fi
+    echo "  insert $ix,$iy,$iz $3 x$4 = $reply"
     ctl wait 4
     has $1 "$3" "$4"
     set_energy $5 "$6"
@@ -213,30 +229,53 @@ progress_of() { sed -nE 's/.*progress ([0-9]+)\/1000.*/\1/p' <<<"$1"; }
 rate_of() { sed -nE 's/.*, ([0-9]+) FE\/t,.*/\1/p' <<<"$1"; }
 tier_of() { sed -nE 's/.*tier ([a-z]+) \(batch ([0-9]+), x[0-9.]+\).*/\1 \2/p' <<<"$1"; }
 recipes_of() { sed -nE 's/.*recipes own ([0-9]+) \+ proxied ([0-9]+).*/\1 \2/p' <<<"$1"; }
+# own_proxied_of: the same two counts from the `recipes` command's summary line
+# (`…: own 1 + proxied 3 (4 recipes)`), which is what `recipes_line` returns.
+own_proxied_of() { sed -nE 's/.*own ([0-9]+) \+ proxied ([0-9]+).*/\1 \2/p' <<<"$1"; }
 
-# stack_at X Y Z SLOT: this port's item-slot readout, after a fresh reply (the line names the
-# slot and position, and the t-free command has no other uniqueness, so compare with the previous
-# line and wait for a new one).
-stack_at() { # stack_at X Y Z SLOT
-    local out line before
-    before=$(ctl messages 20 | jq -r '.chat[]' | grep -E "^slot $4 at $1,$2,$3:" | head -1 || true)
-    say "industrialization_overdrive stack $1 $2 $3 $4"
-    for _ in $(seq 1 25); do
+# data_get X Y Z PATH: vanilla's `/data get block`, which is the item readout now that the release
+# carries none — it prints the block entity's saved items, component patch included. A repeated
+# read of unchanged data is the same line, so this counts the matching lines and waits for one more.
+data_get() { # data_get X Y Z PATH
+    local out before count
+    local pattern="^$1, $2, $3 has the following block data:"
+    before=$(ctl messages 40 | jq -r '.chat[]' | grep -cE "$pattern" || true)
+    ctl command "data get block $1 $2 $3 $4" >/dev/null
+    for _ in $(seq 1 20); do
         ctl wait 4 >/dev/null
-        out=$(ctl messages 20)
-        line=$(jq -r '.chat[]' <<<"$out" | grep -E "^slot $4 at $1,$2,$3:|No block entity" | head -1 || true)
-        if [ -n "$line" ] && [ "$line" != "$before" ]; then
-            echo "$line"
+        out=$(ctl messages 40)
+        count=$(jq -r '.chat[]' <<<"$out" | grep -cE "$pattern" || true)
+        if [ "${count:-0}" -gt "${before:-0}" ]; then
+            # `.chat[]` is newest first: the newest matching line is the one just printed.
+            jq -r '.chat[]' <<<"$out" | grep -E "$pattern" | head -1
             return
         fi
     done
-    echo "NO-STACK $(jq -c '{chat,action_bar}' <<<"$out")"
+    echo "NO-DATA $(jq -c '{chat}' <<<"$out")"
 }
 
 # inverts LEG: whether this run inverts that leg's assertion (`SELFTEST=1` still means the freeze
 # leg, the first one that had a counterfactual).
 inverts() {
     [ "$SELFTEST" = "$1" ] || { [ "$SELFTEST" = 1 ] && [ "$1" = "freeze" ]; }
+}
+
+# recipes_line: the `/industrialization_overdrive recipes` readout, after a fresh reply. The table
+# is re-read from the game on every call, which is also how a data pack's row is picked up.
+recipes_line() {
+    local out line before
+    before=$(ctl messages 30 | jq -r '.chat[]' | grep -E "^industrialization_overdrive:pyrolyse_oven: own " | head -1 || true)
+    say "industrialization_overdrive recipes"
+    for _ in $(seq 1 25); do
+        ctl wait 4 >/dev/null
+        out=$(ctl messages 30)
+        line=$(jq -r '.chat[]' <<<"$out" | grep -E "^industrialization_overdrive:pyrolyse_oven: own " | head -1 || true)
+        if [ -n "$line" ] && [ "$line" != "$before" ]; then
+            echo "$line"
+            return
+        fi
+    done
+    echo "NO-RECIPES $(jq -c '{chat}' <<<"$out")"
 }
 
 # expect_oven X Y Z FORMED MISSING [HATCHES]
@@ -551,8 +590,8 @@ leg_i() {
 }
 
 # The component leg: a named stack merged into the input hatch must arrive in the controller with
-# its component. `stack` reads the same item-slot capability the pump moves through, so a rebuild
-# from the item id (the old pump) reads `components []`.
+# its component, read through vanilla's `/data get block` (the release carries no item-slot
+# readout). A pump that rebuilt the stack from its item id would print no component.
 leg_j() {
     echo "== J: a named stack pumped through a hatch keeps its component =="
     place $E_AT industrialization_overdrive:pyrolyse_oven
@@ -561,21 +600,165 @@ leg_j() {
     ctl command 'data merge block -7 100 0 {Items:[{Slot:0b,id:"minecraft:oak_log",count:4,components:{"minecraft:custom_name":"Pumped Logs"}}]}' >/dev/null
     ctl wait 6
     echo "  input hatch(-7,100,0) after the merge: $(slots -7 100 0)"
-    local line
-    line=$(stack_at $E_AT 0)
-    echo "  controller slot 0: $line"
+    local items
+    items=$(data_get $E_AT Items)
+    echo "  controller items: $items"
     if inverts component; then
-        grep -q "components \[\]" <<<"$line" \
-            || fail "SELFTEST: expected the rebuilt stack to read no component; got '$line' (expected this failure)"
+        grep -q "minecraft:custom_name" <<<"$items" \
+            && fail "SELFTEST: expected the rebuilt stack to carry no component; got '$items' (expected this failure)"
         echo "  SELFTEST: the component was lost on the way — as the inversion demands"
     else
-        grep -q "minecraft:oak_log x4," <<<"$line" \
-            || fail "the named stack did not reach the controller: '$line'"
-        grep -q "components \[minecraft:custom_name\]" <<<"$line" \
-            || fail "the component was lost in the pump: '$line'"
+        grep -q 'count: 4,' <<<"$items" \
+            || fail "the named stack did not reach the controller: '$items'"
+        grep -q 'minecraft:custom_name": "Pumped Logs"' <<<"$items" \
+            || fail "the component was lost in the pump: '$items'"
         has_none -7 100 0
         echo "  the component crossed the hatch intact"
     fi
+}
+
+# The effective-limit leg: the pump must size a move by the stack's own `minecraft:max_stack_size`
+# override, because that is the count the game's write boundary enforces.
+#
+# K1 (a legal state): the controller's input slot holds 12 of a 16-limited stack and the hatch 8 of
+# the same, both carrying the patch. The room is 16 - 12 = 4; sized by the *registered* 64 the old
+# pump asked for all 8, the 20-count target write was refused, the refusal was ignored and the 8
+# logs of the move vanished with the source cleared.
+#
+# K2 (a state the boundary refuses): a stack of 64 carrying `max_stack_size:16` cannot be written
+# back (a 48 remainder is over its own limit), so no legal move exists. The abort must leave both
+# sides exactly as they were; the old pump cleared the source and lost all 64.
+leg_k() {
+    echo "== K: a hatch move uses the stack's own limit, and a refused write loses nothing =="
+    place $F_AT industrialization_overdrive:pyrolyse_oven
+    build_oven $F_AT "-7 100 6" "-5 102 9" "-5 100 6" modern_industrialization:cupronickel_coil
+    expect_oven $F_AT true 0 3
+    # K1: a legal 12-of-16 in the controller and 8-of-16 in the hatch: room for 4.
+    ctl command 'data merge block -6 101 6 {Items:[{Slot:0b,id:"minecraft:cobblestone",count:12,components:{"minecraft:max_stack_size":16}}]}' >/dev/null
+    ctl wait 6
+    ctl command 'data merge block -7 100 6 {Items:[{Slot:0b,id:"minecraft:cobblestone",count:8,components:{"minecraft:max_stack_size":16}}]}' >/dev/null
+    ctl wait 20
+    local hatch kept slot0
+    hatch=$(slot_item -7 100 6 0)
+    kept=$(data_get -7 100 6 Items)
+    slot0=$(data_get $F_AT Items)
+    echo "  K1 input hatch(-7,100,6) slot 0 = $hatch"
+    echo "  K1 input hatch items = $kept"
+    echo "  K1 controller items = $slot0"
+    if inverts limit; then
+        # The counterfactual: sized by the registered 64 the whole 8 is taken, the 20-count write
+        # is refused, the refusal is ignored and the hatch is left empty.
+        [ "$hatch" = "empty" ] \
+            || fail "SELFTEST: expected the old pump to empty the hatch; it holds '$hatch' (expected this failure)"
+        echo "  SELFTEST: the move was sized by the registered limit and lost its tail — as the inversion demands"
+    else
+        grep -q 'id: "minecraft:cobblestone"' <<<"$slot0" \
+            || fail "the controller must keep its stack: '$slot0'"
+        grep -q 'count: 16,' <<<"$slot0" \
+            || fail "4 must move: the room under the stack's own 16 limit (12 + 4): '$slot0'"
+        grep -q '"minecraft:max_stack_size": 16' <<<"$slot0" \
+            || fail "the moved half keeps the limit component: '$slot0'"
+        grep -q 'count: 4,' <<<"$kept" \
+            || fail "4 must stay in the hatch (12 + 8 = 20 items, none destroyed): '$kept'"
+        echo "  4 moved, 4 kept: 20 items, the limit (not the registered 64) decided the move"
+    fi
+    # K2: a state the write boundary refuses. The controller's own output slot holds 64 of a
+    # 16-limited stack and the output hatch is empty, so the move is planned (the target is empty,
+    # the limit says 16) and the source's 48-count remainder is over its own limit: the write is
+    # refused, the pair does not commit, and the tick's transaction rolls both sides back.
+    ctl command 'data merge block -6 101 6 {Items:[{Slot:1b,id:"minecraft:diorite",count:64,components:{"minecraft:max_stack_size":16}}]}' >/dev/null
+    ctl wait 20
+    local source out_hatch
+    source=$(data_get $F_AT Items)
+    out_hatch=$(slot_item -5 102 9 0)
+    echo "  K2 controller items = $source"
+    echo "  K2 output hatch slot 0 = $out_hatch"
+    grep -q 'id: "minecraft:diorite"' <<<"$source" \
+        || fail "a refused move must leave the source stack in place: '$source'"
+    grep -q 'count: 64,' <<<"$source" \
+        || fail "a refused move must not rewrite the source stack: '$source'"
+    [ "$out_hatch" = "empty" ] \
+        || fail "a refused move must write nothing to the destination; the hatch holds '$out_hatch'"
+    echo "  K2 aborted: the refused write consumed nothing"
+}
+
+# The two-result leg: the oven's output is ONE slot, so a craft that makes two distinct items can
+# never be stored atomically. The jar's and the parent's shipped rows each make one item; the
+# recipe format (a list) lets a data pack declare two, which is what this leg installs. The result
+# must be refused before any input or energy is spent, and the same row with one result must run —
+# the differential that says the refusal is about the second result, not about the input.
+leg_l() {
+    echo "== L: a recipe with two distinct results is refused until its whole result fits =="
+    local pack file counts line energy progress
+    ctl command 'datapack create io_probe "e2e two-result probe"' >/dev/null
+    ctl wait 4
+    pack=$(find "$SCRATCH" -type d -path "*/datapacks/io_probe" 2>/dev/null | head -1)
+    [ -n "$pack" ] || fail "the world's datapacks folder was not created"
+    file=$pack/data/io_probe/recipe/two_outputs.json
+    mkdir -p "$pack/data/io_probe/recipe"
+    cat > "$file" <<'JSON'
+{
+  "type": "modern_industrialization:coke_oven",
+  "eu": 8,
+  "duration": 20,
+  "item_inputs": { "item": "minecraft:bamboo", "amount": 1 },
+  "item_outputs": [
+    { "item": "minecraft:charcoal", "amount": 1 },
+    { "item": "modern_industrialization:coke", "amount": 1 }
+  ]
+}
+JSON
+    ctl command "reload" >/dev/null
+    ctl wait 20
+    counts=$(own_proxied_of "$(recipes_line)")
+    echo "  table after the data pack: own/proxied = ${counts:-<none>}"
+    [ "$counts" = "1 3" ] \
+        || fail "the data pack's coke-oven row was not read by type (expected own 1 + proxied 3): '${counts:-<none>}'"
+    place $G_AT industrialization_overdrive:pyrolyse_oven
+    build_oven $G_AT "-7 100 12" "-5 102 15" "-5 100 12" modern_industrialization:cupronickel_coil
+    expect_oven $G_AT true 0 3
+    feed_item "$G_AT" "-7 100 12" minecraft:bamboo 1 "-5 100 12" 12800
+    ctl wait 100
+    line=$(info $G_AT)
+    energy=$(energy_of "$line")
+    progress=$(progress_of "$line")
+    echo "  oven($G_AT) after 100 ticks with the two-result row: $line"
+    if inverts outputs; then
+        # The counterfactual: a row checked per result (not as a whole) starts and drops half.
+        [ "$progress" != "0" ] \
+            || fail "SELFTEST: expected the old code to start the two-result row; progress is $progress (expected this failure)"
+        echo "  SELFTEST: the two-result row was started — as the inversion demands"
+    else
+        [ "$progress" = "0" ] || fail "a two-result row must not start: progress $progress"
+        [ "$energy" = "12800" ] || fail "no energy may be spent on a craft that cannot be stored: buffer $energy"
+        has_none -5 102 15
+        has $G_AT minecraft:bamboo 1
+        echo "  refused: no input consumed, no energy spent, nothing made"
+    fi
+    # The differential: the same row with ONE result runs, so the refusal was the second result.
+    cat > "$file" <<'JSON'
+{
+  "type": "modern_industrialization:coke_oven",
+  "eu": 8,
+  "duration": 20,
+  "item_inputs": { "item": "minecraft:bamboo", "amount": 1 },
+  "item_outputs": { "item": "minecraft:charcoal", "amount": 1 }
+}
+JSON
+    ctl command "reload" >/dev/null
+    ctl wait 20
+    # The same summary line as before, so re-read the table by running the command again (it
+    # re-reads the game's recipes on every call) rather than by a "new line" poll.
+    say "industrialization_overdrive recipes"
+    ctl wait 20
+    ctl wait 200
+    has -5 102 15 minecraft:charcoal 1
+    line=$(info $G_AT)
+    energy=$(energy_of "$line")
+    echo "  oven($G_AT) after the single-result run: $line"
+    [ "$energy" = "11200" ] \
+        || fail "the one-result run pays 8 EU/t x 20 t x 10 FE/EU = 1,600 FE of 12,800; buffer is $energy"
+    echo "  the same input runs once the whole result fits in one slot"
 }
 
 legs() {
@@ -590,8 +773,10 @@ legs() {
     leg_g
     leg_i
     leg_j
+    leg_k
+    leg_l
 }
 
 launch
 legs
-echo "PASS: the pyrolyse oven forms from the parent's blocks, runs the jar recipe through an energy hatch, freezes on a broken shell, limits a batch to the output room and moves a named stack with its component"
+echo "PASS: the pyrolyse oven forms from the parent's blocks, runs the jar recipe through an energy hatch, freezes on a broken shell, limits a batch to the output room, moves a named stack with its component, sizes a hatch move by the stack's own limit, aborts a write the boundary refuses, and refuses a two-result recipe until its whole result fits"

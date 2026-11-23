@@ -483,6 +483,54 @@ pub trait Slots {
     fn room(&self, item: &str, amount: u32) -> u32;
     /// Puts up to `amount` of `item` into the output slots, answering what did not fit.
     fn put(&mut self, item: &str, amount: u32) -> u32;
+    /// Whether the output slots can take **every** entry of `totals` at once.
+    ///
+    /// The whole result, not each item on its own: a slot holds one item, so asking
+    /// [`Slots::room`] once per entry counts a single free slot once per distinct item and starts
+    /// a craft whose second result can never be stored. An implementation simulates
+    /// [`Slots::put`] over its own output slots and refuses when any of the result is left over.
+    fn room_all(&self, totals: &[(&str, u32)]) -> bool;
+}
+
+/// Whether the `slots` can take every one of `totals`, all at once — the simulation behind
+/// [`Slots::room_all`].
+///
+/// Each slot holds at most `stack_size` of one item, and a result that another item already
+/// occupies gets nothing from that slot: this is exactly what [`Slots::put`] does, so a refusal
+/// here means a real put would have left items behind.
+#[must_use]
+pub fn stores_all<K: Copy + PartialEq>(
+    slots: &[Option<(K, u32)>],
+    totals: &[(K, u32)],
+    stack_size: impl Fn(K) -> u32,
+) -> bool {
+    let mut taken: Vec<Option<(K, u32)>> = slots.to_vec();
+    for (item, amount) in totals {
+        let limit = stack_size(*item);
+        let mut left = *amount;
+        for slot in &mut taken {
+            if left == 0 {
+                break;
+            }
+            match slot {
+                Some((held, count)) if held == item => {
+                    let fits = limit.saturating_sub(*count).min(left);
+                    *count += fits;
+                    left -= fits;
+                }
+                Some(_) => {}
+                None => {
+                    let fits = limit.min(left);
+                    *slot = Some((*item, fits));
+                    left -= fits;
+                }
+            }
+        }
+        if left > 0 {
+            return false;
+        }
+    }
+    true
 }
 
 /// One machine recipe, in the shape the oven runs it: what it takes, what it makes, its EU a
@@ -529,27 +577,27 @@ impl OvenRecipe {
         totals
     }
 
-    /// Whether the output slots can take everything a `batches` run makes.
+    /// Whether the output slots can take everything a `batches` run makes — the **complete**
+    /// result, checked atomically.
     ///
     /// The tick spends the inputs and the energy only for a batch that passes this, so a batch
     /// whose product the output slot cannot hold is never started (and a run that finished while
-    /// the output filled waits rather than dropping its product).
+    /// the output filled waits rather than dropping its product). A craft with two distinct
+    /// results needs two slots: the oven's output is one, so such a row is refused here and never
+    /// takes an input or a unit of energy it could not turn into a stored product.
     #[must_use]
     pub fn outputs_fit(&self, slots: &dyn Slots, batches: u32) -> bool {
-        self.output_totals(batches)
-            .iter()
-            .all(|(item, amount)| slots.room(item, *amount) >= *amount)
+        slots.room_all(&self.output_totals(batches))
     }
 
     /// The most crafts whose inputs the slots can supply *and* whose whole product they can hold,
-    /// at most `max`.
+    /// at most `max`. A row whose complete result cannot be stored at any batch size is `0`, so
+    /// the tick skips it instead of starting a craft it would have to drop.
     #[must_use]
     pub fn batches_that_fit(&self, slots: &dyn Slots, max: u32) -> u32 {
         let mut batches = self.batches_for(slots, max);
-        for (item, amount) in self.output_totals(1) {
-            if let Some(fits) = slots.room(item, u32::MAX).checked_div(amount) {
-                batches = batches.min(fits);
-            }
+        while batches > 0 && !self.outputs_fit(slots, batches) {
+            batches -= 1;
         }
         batches
     }
@@ -1211,6 +1259,66 @@ pub enum Target {
     Mismatched,
 }
 
+/// What reading one slot answered.
+///
+/// A refusal is **not** an empty slot: the pump cannot know what the slot holds, so it must abort
+/// rather than act on an answer it did not get. Collapsing the two is how a stack is taken out of
+/// a slot that was never read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlotRead<T> {
+    /// The slot holds this.
+    Holds(T),
+    /// The slot is empty.
+    Empty,
+    /// The read was refused: a stale handle, a slot the entity does not declare, or a read the
+    /// host will not serve.
+    Failed,
+}
+
+impl<T> SlotRead<T> {
+    /// What a `Result<Option<T>, _>` read answered.
+    #[must_use]
+    pub fn of<E>(read: Result<Option<T>, E>) -> Self {
+        match read {
+            Ok(Some(value)) => Self::Holds(value),
+            Ok(None) => Self::Empty,
+            Err(_) => Self::Failed,
+        }
+    }
+}
+
+/// What one of a move's two writes reported.
+///
+/// The pump writes both sides inside one transaction, so keeping one side of a pair whose other
+/// side was denied either duplicates the items or destroys them: only two real changes commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteOutcome {
+    /// The write changed the slot.
+    Changed,
+    /// The write reported no change: the value was already there, or the holder would not take it.
+    Unchanged,
+    /// The write was denied: a stale handle, an invalid stack or a count over the slot's limit.
+    Denied,
+}
+
+impl WriteOutcome {
+    /// What a write's `Result<bool, _>` answered.
+    #[must_use]
+    pub fn of<E>(write: Result<bool, E>) -> Self {
+        match write {
+            Ok(true) => Self::Changed,
+            Ok(false) => Self::Unchanged,
+            Err(_) => Self::Denied,
+        }
+    }
+
+    /// Whether both halves of a move may be kept.
+    #[must_use]
+    pub fn both(self, other: Self) -> bool {
+        self == Self::Changed && other == Self::Changed
+    }
+}
+
 /// How much energy a move lifts from one buffer into another: what the source holds, what the
 /// target's room allows and the move's own limit, whichever is smallest, never negative.
 #[must_use]
@@ -1361,6 +1469,14 @@ mod tests {
                 None => self.output = Some((item.to_owned(), fits)),
             }
             amount - fits
+        }
+
+        fn room_all(&self, totals: &[(&str, u32)]) -> bool {
+            let slots = [self
+                .output
+                .as_ref()
+                .map(|(item, count)| (item.as_str(), *count))];
+            stores_all(&slots, totals, |_| STACK_SIZE)
         }
     }
 
@@ -1933,6 +2049,117 @@ mod tests {
     }
 
     #[test]
+    fn a_recipe_with_two_distinct_results_is_refused_even_into_an_empty_output_slot() {
+        // Each result fits the one empty slot when asked on its own; together they cannot, because
+        // a slot holds one item. The check must be on the complete result.
+        let two = OvenRecipe {
+            id: "test:two".to_owned(),
+            inputs: vec![(RecipeInput::tag(LOGS), 4)],
+            outputs: vec![
+                ("minecraft:charcoal".to_owned(), 5),
+                ("modern_industrialization:coke".to_owned(), 1),
+            ],
+            eu: 8,
+            duration: 160,
+        };
+        let bag = Bag::with_input("minecraft:oak_log", 4);
+        assert_eq!(
+            bag.room("minecraft:charcoal", 5),
+            5,
+            "the first result alone fits the empty slot"
+        );
+        assert_eq!(
+            bag.room("modern_industrialization:coke", 1),
+            1,
+            "and the second result alone fits it too"
+        );
+        assert!(
+            !two.outputs_fit(&bag, 1),
+            "the two results cannot both be stored in one slot"
+        );
+        assert_eq!(
+            two.batches_that_fit(&bag, 8),
+            0,
+            "a craft whose whole result cannot be stored is never sized"
+        );
+    }
+
+    #[test]
+    fn a_two_result_recipe_takes_nothing_and_spends_nothing() {
+        let two = OvenRecipe {
+            id: "test:two".to_owned(),
+            inputs: vec![(RecipeInput::tag(LOGS), 4)],
+            outputs: vec![
+                ("minecraft:charcoal".to_owned(), 1),
+                ("modern_industrialization:coke".to_owned(), 1),
+            ],
+            eu: 8,
+            duration: 160,
+        };
+        let recipes = vec![two];
+        let mut oven = Oven::new();
+        oven.formed = true;
+        oven.energy = OVEN_CAPACITY_FE;
+        let mut bag = Bag::with_input("minecraft:oak_log", 4);
+        let started = oven.tick(&mut bag, &recipes);
+        assert_eq!(
+            started.batches, 0,
+            "no run may start for an unstorable result"
+        );
+        assert_eq!(started.energy_used_fe, 0, "no energy may be spent");
+        assert_eq!(
+            bag.count(&RecipeInput::tag(LOGS)),
+            4,
+            "the inputs stay in the slot"
+        );
+        assert_eq!(oven.active, None);
+        for _ in 0..200 {
+            oven.tick(&mut bag, &recipes);
+        }
+        assert_eq!(
+            bag.has("minecraft:charcoal"),
+            0,
+            "nothing may be made, so nothing is dropped"
+        );
+        assert_eq!(
+            oven.energy, OVEN_CAPACITY_FE,
+            "the buffer is untouched by a craft that is refused"
+        );
+    }
+
+    #[test]
+    fn a_two_result_row_does_not_block_a_single_result_row_that_fits() {
+        let two = OvenRecipe {
+            id: "test:two".to_owned(),
+            inputs: vec![(RecipeInput::tag(LOGS), 4)],
+            outputs: vec![
+                ("minecraft:charcoal".to_owned(), 1),
+                ("modern_industrialization:coke".to_owned(), 1),
+            ],
+            eu: 8,
+            duration: 160,
+        };
+        let one = OvenRecipe {
+            id: "test:one".to_owned(),
+            inputs: vec![(RecipeInput::tag(LOGS), 4)],
+            outputs: vec![("minecraft:charcoal".to_owned(), 5)],
+            eu: 8,
+            duration: 160,
+        };
+        let recipes = vec![two, one];
+        let mut oven = Oven::new();
+        oven.formed = true;
+        oven.energy = 12_800;
+        let mut bag = Bag::with_input("minecraft:oak_log", 4);
+        let started = oven.tick(&mut bag, &recipes);
+        assert_eq!(
+            started.batches, 1,
+            "the row whose single result fits must start, not the two-result row before it"
+        );
+        assert_eq!(oven.active.as_deref(), Some("test:one"));
+    }
+
+    #[test]
     fn a_recipe_whose_product_cannot_fit_does_not_block_one_that_can() {
         // The output holds 62 charcoal: room for 2. The first row makes 5 a craft, the second 1.
         let big = OvenRecipe {
@@ -2101,5 +2328,72 @@ mod tests {
         assert_eq!(move_energy_count(0, 0, 32_000, i32::MAX), 0);
         assert_eq!(move_energy_count(-5, 0, 32_000, i32::MAX), 0);
         assert_eq!(move_energy_count(1_000, 40_000, 32_000, i32::MAX), 0);
+    }
+
+    #[test]
+    fn a_failed_slot_read_is_not_an_empty_slot() {
+        // The pump's three answers must stay apart: acting on a failed read as "empty" is how a
+        // slot nobody read is written with a plan built on nothing.
+        assert_eq!(
+            SlotRead::<u8>::of::<()>(Ok(Some(4))),
+            SlotRead::Holds(4),
+            "a read that answered a stack"
+        );
+        assert_eq!(
+            SlotRead::<u8>::of::<()>(Ok(None)),
+            SlotRead::Empty,
+            "an empty slot"
+        );
+        assert_eq!(
+            SlotRead::<u8>::of::<()>(Err(())),
+            SlotRead::Failed,
+            "a refused read is its own answer"
+        );
+        assert_ne!(
+            SlotRead::<u8>::Failed,
+            SlotRead::Empty,
+            "a failed read must never be taken for an empty slot"
+        );
+    }
+
+    #[test]
+    fn a_move_is_kept_only_when_both_of_its_writes_changed() {
+        fn outcome(write: Result<bool, ()>) -> WriteOutcome {
+            WriteOutcome::of(write)
+        }
+        assert!(outcome(Ok(true)).both(outcome(Ok(true))));
+        for refused in [outcome(Ok(false)), outcome(Err(()))] {
+            assert!(
+                !outcome(Ok(true)).both(refused),
+                "a commitment with {refused:?} on the other side"
+            );
+            assert!(
+                !refused.both(outcome(Ok(true))),
+                "{refused:?} on the source side"
+            );
+        }
+        assert!(
+            !outcome(Ok(false)).both(outcome(Ok(false))),
+            "two writes that changed nothing did not move anything"
+        );
+    }
+
+    #[test]
+    fn two_distinct_results_never_share_one_slot_but_take_two() {
+        // One empty slot: the first result takes it, the second has nowhere to go.
+        assert!(!stores_all(&[None], &[("a", 5), ("b", 1)], |_| STACK_SIZE));
+        // Two slots: one each, all of it stored.
+        assert!(stores_all(&[None, None], &[("a", 5), ("b", 1)], |_| {
+            STACK_SIZE
+        }));
+        // One item that fits, and the same item twice in the result list, merging into one stack.
+        assert!(stores_all(&[None], &[("a", 30), ("a", 20)], |_| STACK_SIZE));
+        // A stack that is already there leaves room only for the difference.
+        assert!(stores_all(&[Some(("a", 60))], &[("a", 4)], |_| STACK_SIZE));
+        assert!(!stores_all(&[Some(("a", 60))], &[("a", 5)], |_| STACK_SIZE));
+        // A full slot of another item takes nothing.
+        assert!(!stores_all(&[Some(("b", 1))], &[("a", 1)], |_| STACK_SIZE));
+        // The stack's own limit is what a slot holds, not the constant.
+        assert!(!stores_all(&[None], &[("a", 17)], |_| 16));
     }
 }

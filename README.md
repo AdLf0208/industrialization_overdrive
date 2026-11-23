@@ -27,7 +27,10 @@ It runs **every coke-oven recipe** for the same inputs as a coke oven, plus its 
 energy input hatch in the shell; items go in and out through item hatches, and a moved stack keeps
 its name, damage and enchantments. A batch the output slot cannot hold is not started (its inputs
 and energy stay where they are), and a run that finishes when the output has filled waits for room
-instead of discarding its product.
+instead of discarding its product. A move is sized by the stack's own `minecraft:max_stack_size`
+and both of its writes must succeed, so a slot the game refuses leaves the items where they were. A
+recipe that would make **two distinct items** is refused: the oven's output is one slot, so the
+whole result could not be stored atomically, and nothing is spent on it.
 
 The ore-processing by-product (creosote) is **not** produced yet: Horizon cannot store another
 mod's fluid in a block-entity tank at this version, so that output is dropped. The oven has no
@@ -40,9 +43,10 @@ does not ship yet — so in survival you cannot build it for now.
 |---|---|
 | `/industrialization_overdrive info <x> <y> <z>` | the oven's buffer, run progress, rate, `formed`, how many members are missing, the hatch layout, the tier and how many recipes it runs |
 | `/industrialization_overdrive recipes` | the recipe table it runs: its own recipe and the parent's coke recipes read by type |
-| `/industrialization_overdrive stack <x> <y> <z> <slot>` | one item slot of a block entity: id, count, damage and the components the stack carries |
 
-All three are read-only diagnostics (upstream has a GUI instead).
+Both are read-only readouts of **this oven's own** state (upstream has a GUI instead). They read no
+other holder's inventory: `/data get block <x> <y> <z> Items` is vanilla's own read when a harness
+or an operator needs one item slot, components included.
 
 ## Licence
 

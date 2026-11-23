@@ -1,11 +1,11 @@
-# Package receipt — industrialization_overdrive 0.1.1
+# Package receipt — industrialization_overdrive 0.1.2
 
 | field | value |
 |---|---|
-| version | `0.1.1` |
+| version | `0.1.2` |
 | file | `industrialization_overdrive.hmod` |
-| bytes | 53,521 |
-| sha256 | `c4bca2573a5f6f114ccd1d61517bf5f79c4f06849a7b625bfc929f3dc6397509` |
+| bytes | 57,441 |
+| sha256 | `111f3e09e39a4e11be65fdf8467d8bcc925b6e71f80918b8863cb89fd0fbe383` |
 | source | this tag — the tree here is the source that produced the archive |
 | game | 26.3 |
 | horizon | `0a875da91dbb0fdcb7ba8c42c11341aa229af51a` |

@@ -93,6 +93,15 @@ percentage of the recipe's own EU/t, not a flat rate.
 `fluid_outputs [1000 mB modern_industrialization:creosote]` (the datagen writes
 `32 * 20 / 4 = 160` ticks).
 
+**One item result, and that is all the shipped data has.** Every row this oven can read here has a
+single `item_outputs` entry: this jar's file above, and the parent's `coke_oven/coke.json` and
+`coke_oven/coke_dust.json` (`item_outputs` one item each, plus a fluid). The *format* is a list on
+both sides — MI's `MachineRecipe` holds `List<ItemStack>` for its outputs, and `item_outputs` is a
+JSON array in this jar and a JSON object in MI's files — so a data pack can declare a row with two
+distinct item results for the `pyrolyse_oven` kind **or** for the proxied `coke_oven` kind. The port
+accepts such a row at parse time and refuses to run it in game, because its output is one slot
+(0.1.2, review round two); the shipped table never triggers the rule.
+
 ### The recipe type
 
 `PyrolyseOvenRecipeType extends ProxyableMachineRecipeType` and serves its own recipes **plus every

@@ -1,4 +1,4 @@
-# Industrialization Overdrive → Horizon — slice 1, the Pyrolyse Oven (2026-11-21/22, review fixes 2026-11-23)
+# Industrialization Overdrive → Horizon — slice 1, the Pyrolyse Oven (2026-11-21/22, review fixes 2026-11-23, review round two 2026-11-23)
 
 Ported from **Industrialization Overdrive 1.14.0+1.21.1**
 (`WhitePhant0m/Industrialization-Overdrive`, **MIT**, read from the jar's
@@ -9,11 +9,14 @@ files and from the public repository at `master` `ca57bf0` (the 1.14.0 tag is go
 remote: `git ls-remote --tags` lists only 1.15.0/1.15.1), analysis only — what was read and what
 it says is [`FINDINGS.md`](FINDINGS.md).
 
-Status: **0.1.1 — slice 1 ported and verified in game**, and the three points of the first
-publication's static review (`levzzz5154`, of `5d34ff9d`) fixed: the archive now **declares its
-parent dependency**, the oven **limits a batch to the output room before it spends** and **defers
-a completion the output cannot hold**, and the hatch pump **moves the stacks themselves** so a
-named or enchanted stack keeps its components. Details under *Code review fixes (0.1.1)*.
+Status: **0.1.2 — slice 1 ported and verified in game.** 0.1.1 fixed the first review's three
+points (the declared parent dependency, the output-room limit before the spend with a deferred
+completion, and the component-preserving hatch pump). **0.1.2 fixes the three points of review round
+two** (`NikitaMGrimm`, check confirmed green at `028c598339a9`): a hatch move is sized by the
+stack's **effective** limit and **aborts** on a refused read or write instead of half-moving, the
+tick validates the **complete** craft result against the oven's one slot before consuming anything
+(so a **two-result** recipe is refused), and the **inventory diagnostic is gone from the release**
+rather than left available to every player. Details under *Code review fixes (0.1.2)*.
 
 The **Pyrolyse Oven**: a 33-member 3 wide × 3 tall × 4 deep multiblock of the parent's
 `bronze_plated_bricks` and coils, a coil-keyed batch tier (cupronickel 8 at ×1.0, kanthal 32 at
@@ -45,9 +48,9 @@ pin.
   MIT, effective MIT, matches True*). Nothing was relicensed. The two textures the jar ships are
   carried unchanged, with their sha256 in `LICENSE-NOTICE.md`; the block model is port-authored
   (the jar's is a JSON for MI's client-side `machine` loader).
-- **Version 0.1.1, first publication still open (PR #1663).** 0.1.0 was the first submission; this
-  is a new version appended to the same PR (never a second one), so the title stays
-  `Add industrialization_overdrive 0.1.1` (the id is not on `main`). The wave brief's prose says
+- **Version 0.1.2, first publication still open (PR #1663).** 0.1.0 was the first submission and each
+  review round appended a new version to the same PR (never a second one), so the title stays
+  `Add industrialization_overdrive 0.1.2` (the id is not on `main`). The wave brief's prose says
   0.2.0; the dispatcher's instruction ("first publication (0.1.0)") and AGENTS.md's `kind` ruling (a
   native mod must start at a version it can keep) win.
   `python3 var/autopilot/dispatch-gate.py industrialization_overdrive` → exit 0, not on `main`.
@@ -91,8 +94,66 @@ Reviewer `levzzz5154` filed one blocker and two real defects against the static 
    `transfer_count`/`Target` pair). `SlotsView::take` and `put` are fixed the same way: a partial
    consume shrinks the stack (keeps its patch) and a put grows the stack that is there instead of
    rebuilding it. In game, a `minecraft:custom_name` stack merged into the input hatch arrives in
-   the controller as `components [minecraft:custom_name]` (leg J), read by the new harness readout
-   `/industrialization_overdrive stack <pos> <slot>`.
+   the controller as `components [minecraft:custom_name]` (leg J), read by the harness readout
+   `/industrialization_overdrive stack <pos> <slot>` at 0.1.1 — **removed in 0.1.2** (review round
+   two, point 3); leg J reads the same items with vanilla's `/data get block <pos> Items`.
+
+### Code review fixes (0.1.2, review round two)
+
+Reviewer `NikitaMGrimm` confirmed the check passes at `028c598339a9` and that the declared parent is
+satisfied, and left three points. Each is fixed with a test first and a leg in game.
+
+1. **A hatch move must use the stack's effective limit, and abort when a write fails.**
+   `pump_item` sized a move with `Host::max_stack_size(item)` — the *registered* limit — and ignored
+   both writes' answers (`let _ = …`). A stack that carries its own `minecraft:max_stack_size`
+   override is written at *that* limit by the game's write boundary, so the pump asked for a count
+   the boundary refuses; with the answer ignored, the source was cleared and the destination stayed
+   empty — the items were gone. `pump_energy` had the same shape (`let _ = merge_data`), where a
+   refused credit after a debit destroys energy and a refused debit after a credit creates it.
+   Now: `effective_stack_size` reads the stack's own override (an explicit removal is vanilla's
+   limit of one) and falls back to the registered limit, aborting when neither answers; the three
+   read answers are distinct (`runtime::SlotRead::{Holds,Empty,Failed}` — a refused read is never
+   taken for an empty slot); a write counts only when it reports a change
+   (`runtime::WriteOutcome::{Changed,Unchanged,Denied}` with `both`); and `pump_hatches` closes the
+   tick's transaction with `commit = false` as soon as one move aborts, so **both sides of every
+   move in that tick roll back**.
+   In game: the controller holds 12 of a 16-limited stack and the hatch 8 of the same, so the room is
+   4 — exactly 4 move and 4 stay (`K1`, 20 items in and 20 accounted for). The counterfactual build
+   (this tree with the 0.1.1 pump, everything else identical) empties the hatch and leaves the
+   controller at 12 under the same scenario: 8 items destroyed
+   (`e2e-counterfactual-0.1.1-pump.log`). `K2` is a state the boundary refuses (64 of a 16-limited
+   stack, so the 48-count remainder is over its own limit): no legal move exists, the pump aborts,
+   and both sides are exactly as they were.
+2. **The complete craft result must be validated against the one output slot before inputs or energy
+   are spent.** `outputs_fit` asked `Slots::room(item, amount)` once per distinct result. With one
+   output slot, two distinct results each see the same free slot — each "fits" alone, neither fits
+   together — so the batch started, took its inputs, spent its energy and then dropped the half that
+   had no room. Now `Slots::room_all` answers for the **whole** result: `runtime::stores_all`
+   simulates `Slots::put` over the implementation's own slots (a slot takes one item; a second
+   distinct result needs a second slot), `outputs_fit` delegates to it, and `batches_that_fit` steps
+   the batch down until the complete result fits (`0` when no batch does), so a refused row is
+   skipped by the start search and cannot block a later row that fits.
+   *The truth about the artefact:* the oven **cannot produce two distinct item results with the data
+   it ships**. The jar's own `pyrolyse_oven/charcoal_from_logs.json` has one `item_outputs` entry,
+   the parent's two coke-oven files have one each, and its one fluid output is dropped by this port
+   (no fluid tank at the pin). The **format** is a list on both sides (MI's `MachineRecipe` holds
+   `List<ItemStack>`), and a data pack can declare a row for the `pyrolyse_oven` or the proxied
+   `coke_oven` kind with two — which is exactly how the leg installs one. So the guard is not dead
+   code; it is the rule that keeps a data-pack row from consuming a craft it cannot store, and the
+   shipped table never triggers it.
+   In game (`L`): a data pack's coke-oven row (`1 bamboo -> charcoal + coke`, unique input) is read
+   by type (`own 1 + proxied 3`), and the oven takes **no** bamboo and spends **none** of its 12,800
+   FE over 100 ticks; the same row rewritten with one result runs and pays exactly 1,600 FE. That
+   differential is what proves the refusal is about the second result and not about the input.
+3. **The inventory diagnostic is out of the release.** `/industrialization_overdrive stack <pos>
+   <slot>` read *any* block entity's item slot (id, count, damage, components) and every player could
+   run it. It is **removed** — `register_commands` now carries only `recipes` and `info`, both of
+   which read this oven's own saved keys. Nothing was lost for the harness or an operator: vanilla's
+   `/data get block <x> <y> <z> Items` prints the same items with their component patch
+   (`Horizon`'s command path serialises a mod block entity through `encode_block_entity`, which writes
+   its `Items`), and leg J now asserts the component through it. (Requiring operator permission was
+   the other allowed answer; removal was chosen because it deletes the class instead of gating one
+   command.)
 
 ## The slice, and why it is the core family
 
@@ -184,6 +245,46 @@ _not_block_one_that_can`, was red against the old "first row that has inputs" se
 `right: 1` — `sdk-test-red-livelock-0.1.1.log`); the start path now uses `find_map` over
 `batches_that_fit`, and `can_start` is gone (its rule is implied).
 
+### 0.1.2 reds (review round two)
+
+The complete-result rule came first as three failing tests against the 0.1.1 code
+(`sdk-test-red-two-outputs-0.1.2.log`, exit 101):
+
+```
+test runtime::tests::a_recipe_with_two_distinct_results_is_refused_even_into_an_empty_output_slot ... FAILED
+test runtime::tests::a_two_result_recipe_takes_nothing_and_spends_nothing ... FAILED
+test runtime::tests::a_two_result_row_does_not_block_a_single_result_row_that_fits ... FAILED
+
+the two results cannot both be stored in one slot
+assertion `left == right` failed: no run may start for an unstorable result
+  left: 1
+ right: 0
+assertion `left == right` failed
+  left: Some("test:two")
+ right: Some("test:one")
+
+test result: FAILED. 30 passed; 3 failed
+```
+
+Then the fix (plus the read/write-answer types and the store simulation, each with its own test) and
+**36 tests** green.
+
+The pump's rule has no unit test that can reach the glue (`pump_item` needs a host), so its red is a
+**counterfactual game build**: this tree with `pump_item` restored to the 0.1.1 shape (registered
+limit, `let _ =` writes) and everything else identical — the same e2e, the same scenario, the same
+data (`e2e-counterfactual-0.1.1-pump.log`):
+
+```
+== K: a hatch move uses the stack's own limit, and a refused write loses nothing ==
+  K1 input hatch(-7,100,6) slot 0 = empty
+  K1 input hatch items = NO-DATA {"chat":["Found no elements matching Items", …]}
+  K1 controller items = -6, 101, 6 has the following block data: [{components: {"minecraft:max_stack_size": 16}, count: 12, Slot: 0b, id: "minecraft:cobblestone"}]
+FAIL: 4 must move: the room under the stack's own 16 limit (12 + 4): '… count: 12 …'
+```
+
+Eight of the twenty items destroyed by a refused write whose answer was ignored. On 0.1.2 the same
+leg reads `4 moved, 4 kept: 20 items, the limit (not the registered 64) decided the move`.
+
 ## What was built, file by file
 
 | piece | where |
@@ -193,11 +294,12 @@ _not_block_one_that_can`, was red against the old "first row that has inputs" se
 | `CoilTier` (batch, cost permille, coil id, saved code), `EnergyTier` (five tiers, buffer `30*20*eu` EU), `Hatch` (the five kinds the jar's `HatchFlags` name, `ENERGY_INPUT` only) | `src/runtime.rs` |
 | `Member`, `shell(coil)` (33 members, exact `initTiers` shape), `match_shell`, `match_shape` (first whole tier, else the closest), `hatch_offsets`, `shell_relevant` | `src/runtime.rs` |
 | `Oven` (buffer, run in milli-FE, batches, tier), `tick` (start → spend → finish, a whole FE at a time; the batch limited by the output room before the spend, a completion the output cannot hold deferred), `status`, `Saved`/`from_saved`/`saved` | `src/runtime.rs` |
-| `OvenRecipe::output_totals` / `outputs_fit` / `batches_that_fit`, `transfer_count` + `Target` (the merge decision, components included), `move_energy_count` | `src/runtime.rs` |
+| `OvenRecipe::output_totals` / `outputs_fit` / `batches_that_fit` (the **complete** result, stepped down until it fits), `Slots::room_all` + `stores_all` (the put simulation), `transfer_count` + `Target` (the merge decision, components included), `SlotRead` (Holds/Empty/Failed), `WriteOutcome` + `both` (Changed/Unchanged/Denied), `move_energy_count` | `src/runtime.rs` |
 | the block entity type + `OvenPart` (`block_entity`, `block_entity_ticks`, `block_entity_on_load`, `block_entity_tick`), the two capabilities, the recipe kinds | `src/lib.rs` |
 | the shape match in `block_changed` and the queued write + hatch pump in `level_tick_post` | `src/lib.rs` |
 | `SlotsView` (tag-aware through `Tags::is_in_tag`), the recipe table cache and its re-read | `src/lib.rs` |
-| `/industrialization_overdrive info <x> <y> <z>`, `/industrialization_overdrive recipes` and `/industrialization_overdrive stack <x> <y> <z> <slot>` (readout, re-read, and one item slot with its components; all harness-read-only additions, recorded below) | `src/lib.rs` |
+| `/industrialization_overdrive info <x> <y> <z>` and `/industrialization_overdrive recipes` (this oven's own readout and the table re-read) | `src/lib.rs` |
+| `pump_item` / `pump_energy` (the stack's effective limit, three-way reads, write-outcome checks, and a transaction that commits only when every move did) and `effective_stack_size` | `src/lib.rs` |
 | the `[dependencies]` table naming the parent, with the reason and the URL the resolver prints when it is missing | `horizon-mod.toml` |
 
 **Hooks:** the slice uses 12 hooks; the API count is 374 items at `check` (`sdk-check.log`).
@@ -227,13 +329,24 @@ _not_block_one_that_can`, was red against the old "first row that has inputs" se
    same guarantee inside one slot. Review fix 0.1.1 (defect 2).
 8. **The proxied table is cached per session** and re-read by `/industrialization_overdrive
    recipes` (a data-pack change is picked up by that command). The tick does not re-read per tick.
-9. **`info`, `recipes` and `stack` are harness additions** (upstream has neither; it has a GUI),
-   like the parent's `info`/`energy`/`shape`. `stack <pos> <slot>` reads one item slot through the
-   same capability the pump uses, including the component keys — the only way an in-game leg can
-   see that a move kept a name (`ctl container` prints id and count only).
+9. **`info` and `recipes` are harness additions** (upstream has a GUI instead), like the parent's
+   `info`/`energy`/`shape`, and both read only **this oven's own** saved keys and recipe table. The
+   item-slot readout 0.1.1 added (`stack <pos> <slot>`) is **removed in 0.1.2**: it read any block
+   entity's inventory and every player could run it. Vanilla's `/data get block <pos> Items` prints
+   the same items with their component patch (`encode_block_entity` writes a mod block entity's
+   `Items`), so the harness lost nothing and the release ships no inventory diagnostic.
 10. **The controller's two internal slots** are the run's buffer; the shell's hatches are the
     automation surface, and the pump moves one stack/one buffer a tick.
-11. **An unformed shell reports the default tier.** When no template matches, the saved `coilTier`
+11. **A hatch move is sized by the stack's effective limit and both writes must commit.**
+    `minecraft:max_stack_size` on the stack wins over the item's registered limit, because that is
+    the number the game's write boundary enforces; a refused read, an unknown limit or a write that
+    does not report a change aborts the tick's hatch transaction, so a move is never kept on one
+    side only. Review fix 0.1.2 (point 1).
+12. **Two distinct results are refused, not split across a slot.** The oven's output is one slot;
+    the complete result is simulated against the real slots before any input or energy is spent, and
+    a row whose whole result cannot be stored is skipped. The shipped table never qualifies (one
+    item result per row); a data-pack row can, and is refused. Review fix 0.1.2 (point 2).
+13. **An unformed shell reports the default tier.** When no template matches, the saved `coilTier`
     is `-1` and the readout prints the cupronickel row (the default) beside `formed false` — the
     field that says the shell is incomplete. The run's own bill is fixed at start, so a tier change
     mid-run cannot reprice it.
@@ -249,7 +362,11 @@ _not_block_one_that_can`, was red against the old "first row that has inputs" se
 | the parent's coke recipes, read by type | **tested** — leg F: `own 1 + proxied 2`, with the coal→coke row's `2 EU/t, 600 ticks` printed |
 | the energy hatch aggregation | **tested** — leg C: the harness fills the *hatch*, the product is made, both are empty |
 | the item hatches in and out | **tested** — leg C: the logs enter through the input hatch and the charcoal leaves through the output hatch |
-| a moved stack's components | **tested** — leg J: a `custom_name` stack merged into the input hatch arrives in the controller as `components [minecraft:custom_name]` (`SELFTEST=component` inverts it) |
+| a moved stack's components | **tested** — leg J: a `custom_name` stack merged into the input hatch arrives in the controller as `components: {"minecraft:custom_name": "Pumped Logs"}` in vanilla's `/data get block -6 101 0 Items` (`SELFTEST=component` inverts it) |
+| a move sized by the stack's own limit | **tested** — leg K1: 12 of a 16-limited stack in the controller and 8 of the same in the hatch move exactly 4 (the room) and keep 4, so 20 items are still 20; the 0.1.1 pump loses 8 under the same scenario (`e2e-counterfactual-0.1.1-pump.log`), and `SELFTEST=limit` inverts the assertion |
+| an aborted move consumes nothing | **tested** — leg K2: a 64-count stack that carries a 16 limit cannot be written back (its 48 remainder is over its own limit), so the source write is refused, the transaction rolls both sides back, and the controller and the output hatch are untouched |
+| a recipe with two distinct results | **tested** — leg L: a data pack's coke-oven row (`bamboo -> charcoal + coke`) is read (`own 1 + proxied 3`) and refused: no input taken, none of 12,800 FE spent, nothing made; the same row with one result runs and pays 1,600 FE (`SELFTEST=outputs` inverts the refusal). No shipped row has two item results — see the review-fix note |
+| an inventory diagnostic in the release | **none shipped** — the `stack` readout was removed in 0.1.2; `info`/`recipes` read this oven's own keys only |
 | a batch limited by the output room | **tested** — leg I: 33 logs, room for 4 and a craft of 5 take nothing and leave 25,600 FE unspent (`SELFTEST=overflow` inverts it) |
 | a short fill (the differential) | **tested** — leg D: 12,780 FE, no charcoal, buffer drained |
 | the declared parent dependency | **tested** — the build refuses a bundle without the parent by name (`dependency-refusal.log`) and so does the game (`dependency-refusal-game.log`); the two-package build compiles the parent first and every leg runs |
@@ -268,22 +385,26 @@ Skills: superpowers/using-superpowers,brainstorming,writing-plans,test-driven-de
 | parent-surface matrix (re-run) | `python3 ports/industrialization_overdrive/tools/parent_surface.py` | **9/33 present** (was 0/33), exit 1 — `evidence/industrialization_overdrive/parent-surface-matrix-slice1.log` |
 | licence read from the jar | `python3 ports/tools/audit_licences.py --mod industrialization_overdrive --fetch` | *declared MIT, effective MIT, matches True* |
 | dispatch gate | `python3 var/autopilot/dispatch-gate.py industrialization_overdrive` | exit 0 (licence ok, not on `main`: first publication) |
-| dependency, build refuses without the parent | `horizon-launcher native-build <this package alone>` | exit 1, `industrialization_overdrive requires missing mod modern_industrialization (…reason… url)` — `dependency-refusal.log` |
-| dependency, game refuses without the parent | the exported two-package game with the parent's folder and library removed, launched | exit 1, `Horizon: mod load refused: industrialization_overdrive requires missing mod modern_industrialization (…)` — `dependency-refusal-game.log` |
+| dependency, build refuses without the parent (0.1.2) | `horizon-launcher native-build <this package alone>` | exit 1, `industrialization_overdrive requires missing mod modern_industrialization (…reason… url)` — `dependency-refusal-0.1.2.log` (the 0.1.1 log is kept beside it) |
+| dependency, game refuses without the parent (0.1.2) | the exported two-package game with `horizon-native-mods/modern_industrialization` removed, launched headless | exit 1, `Horizon: Compiled native mods cannot be loaded: modern_industrialization 0.2.3 …` — `dependency-refusal-game-0.1.2.log` (the engine refuses before any mod code runs; the 0.1.1 log shows our own load-time message) |
 | pure core (red, 0.1.0) | `cargo test --offline`, tests written first | **133 errors**, exit 101 — `sdk-test-red.log` |
 | transfer decision (red, 0.1.1) | `cargo test --offline` | **10 errors** (`transfer_count`/`Target` absent), exit 101 — `sdk-test-red-0.1.1.log` |
 | overflow rule (red, 0.1.1) | the three new tests against the old tick | **3 failed / 2 passed**, exit 101 — `sdk-test-red-overflow-0.1.1.log` |
 | recipe selection (red, 0.1.1) | the new test with the first-row-only selection | **0 passed / 1 failed** (`left: 0, right: 1`), exit 101 — `sdk-test-red-livelock-0.1.1.log` |
-| pure core | `cargo test --offline` | **30 passed; 0 failed** — `sdk-test.log` |
-| lints / format | `cargo clippy --offline --all-targets -- -D warnings`, `cargo fmt --check` | exit 0, 0 warnings; clean — `sdk-clippy.log` |
-| package | `cargo horizon-mod build` twice (`rm -f Cargo.lock` between, the same `zip -d Cargo.lock` on each) | byte-identical, no packed lock — `sdk-build.log` |
-| package shape | `cargo horizon-mod check industrialization_overdrive.hmod` | 53,521 B, SHA-256 `c4bca257…7509`, 21 entries, `0.1.1 (native-mod … for 26.3)` — `sdk-check-artifact.log` |
-| forward fit | `fits --build 0a875da` / `fits --build 0b14f8a` | `0a875da  made for` / `0b14f8a  fits` — `sdk-fits.log` |
-| package gate | `python3 ports/tools/verify-sdk-package.py industrialization_overdrive` | **1/1** |
-| in-game (modded) | `tools/build-two-mod.sh rebuild` then `tools/e2e.sh` | `Compiling modern_industrialization (1 of 2)` + `Compiling industrialization_overdrive (2 of 2)`; **PASS** + `EXIT:0` (legs A–J) — `evidence/industrialization_overdrive-e2e/e2e-launcher-two-mod-full.log` |
-| in-game (control) | the same with `GAME=$CONTROL_GAME` | **FAIL** + `EXIT:1` (`Unknown block type 'industrialization_overdrive:pyrolyse_oven'`) |
-| fail-capability | `SELFTEST=1` (inverts the broken-shell freeze) | **FAIL** + `EXIT:1` |
-| log gate | `python3 ports/tools/check-e2e-logs.py industrialization_overdrive-e2e --strict` | logs=9 ok=9 |
+| complete-result rule (red, 0.1.2) | the three new tests against the 0.1.1 `outputs_fit`/`batches_that_fit` | **3 failed / 30 passed**, exit 101 — `sdk-test-red-two-outputs-0.1.2.log` |
+| pump rule (red, 0.1.2, in game) | the counterfactual build (this tree with the 0.1.1 `pump_item`) on the same e2e | **FAIL** at leg K1: the hatch emptied, the controller left at 12 — 8 items destroyed — `industrialization_overdrive-e2e/e2e-counterfactual-0.1.1-pump.log` |
+| pure core | `cargo test --offline` | **36 passed; 0 failed** — `sdk-test.log` |
+| lints / format | `cargo clippy --offline --all-targets -- -D warnings`, `cargo fmt --check` | exit 0, 0 warnings; clean — `sdk-clippy.log`, `sdk-fmt.log` |
+| SDK item count | `cargo horizon-mod check` on the tree | 382 items of the API (12 hooks), exit 0, only the two pre-existing `Default`/field notes — `sdk-check.log` |
+| package | `cargo horizon-mod build` twice (`rm -f Cargo.lock` between, the same `zip -d Cargo.lock` on each), `cmp` | byte-identical, no packed lock, 21 entries — `sdk-build.log` |
+| package shape | `cargo horizon-mod check industrialization_overdrive.hmod` | 57,441 B, SHA-256 `111f3e09…e383`, 21 entries, `0.1.2 (native-mod … for 26.3)` — `sdk-check-artifact.log` |
+| forward fit | `fits --build 0a875da` / `fits --build 0b14f8a` | `0a875da  made for` / `0b14f8a  fits`, both exit 0 — `sdk-fits.log` |
+| package gate | `python3 ports/tools/verify-sdk-package.py industrialization_overdrive` | **1/1** (`package matches the tree`, runtime byte-identical) |
+| recipe types | `python3 ports/tools/check-recipe-types.py industrialization_overdrive` | `ok` (its own kind registered with type **and** serializer) |
+| in-game (modded) | the two-package build, then `tools/e2e.sh` | `Compiling industrialization_overdrive (2 of 2)`; **PASS** + `EXIT:0`, legs A–L — `industrialization_overdrive-e2e/e2e-launcher-two-mod-0.1.2.log` |
+| in-game (control) | the same with `GAME=$CONTROL_GAME` | **FAIL** + `EXIT:1` (`expected … got 'minecraft:air'`) — `e2e-control-0.1.2.log` |
+| fail-capability ×5 | `SELFTEST=1` (freeze), `=overflow`, `=component`, `=limit`, `=outputs` | **FAIL** + `EXIT:1` each — `e2e-selftest-freeze-0.1.2.log`, `…-overflow-0.1.2.log`, `…-component-0.1.2.log`, `…-limit-0.1.2.log`, `…-outputs-0.1.2.log` |
+| log gate | `python3 ports/tools/check-e2e-logs.py industrialization_overdrive-e2e --strict` | logs=20 ok=20, 0 missing-exit, 0 bad-exit |
 | skills gate | `python3 ports/tools/check-skills.py --notes ports/industrialization_overdrive --strict` | PASS |
 
 The ladder in full, with the transcript: [`VALIDATION.md`](VALIDATION.md).
@@ -328,6 +449,22 @@ The ladder in full, with the transcript: [`VALIDATION.md`](VALIDATION.md).
    mod's, so the lock is stripped (`zip -d Cargo.lock`) from the deliverable both times; the two
    stripped builds are `cmp`-identical. If a later pin's clean build genuinely needs a mod lock,
    `verify-sdk-package.py`'s rule has to learn about `horizon-mod.toml`'s `[dependencies]` table.
+8. **A world data pack reaches another package's recipe kind — and this port's table.** `/datapack
+   create <id> <description>` (the description argument is required, and the subcommand is level 4)
+   writes the pack and its `pack.mcmeta` with the engine's own data-pack format; a recipe file under
+   `<world>/datapacks/<id>/data/<ns>/recipe/` plus `/reload` makes `Host::recipes_of_type` return it.
+   This is how leg L installs a two-result coke-oven row and reads `own 1 + proxied 3`. The world
+   root is `<HORIZON_HOME>/saves/<world>/datapacks`.
+9. **`/data get block <pos> Items` is the item readout a release should use.** It serialises a mod
+   block entity through `encode_block_entity`, which writes its container's `Items` including the
+   component patch (`{components: {"minecraft:max_stack_size": 16}, count: 64, Slot: 0b, id: …}`), so
+   an in-game leg can assert components and the mod needs no item-slot command of its own.
+10. **`op`/`deop` exist only on a dedicated server at this pin.** They are registered by
+    `register_dedicated`, so in a singleplayer world the harness cannot lower its own permission
+    level to prove an operator gate from the negative side; a command block runs at game-master (2)
+    and a function at `function-permission-level` (2 unless a dedicated server sets it). That is why
+    review round two's point 3 was answered by **removing** the inventory diagnostic instead of
+    gating it: the gate could be shown to work for an op, but not shown to refuse in this harness.
 
 
 ## Next slice
