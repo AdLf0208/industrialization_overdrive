@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build and export the TWO-package game the Pyrolyse Oven needs:
-# `modern_industrialization` (the parent, 0.2.3) + `industrialization_overdrive` (this port).
+# `modern_industrialization` (the parent, >=0.2.3) + `industrialization_overdrive` (this port).
 #
 # The oven's shell is made of the **parent's** blocks (`bronze_plated_bricks`, the coils, the
 # bronze and the energy hatches), so a game carrying only this package cannot build it — the
@@ -21,7 +21,7 @@
 set -euo pipefail
 
 CAMPAIGN=${CAMPAIGN:-/home/adlf/Desktop/all_the_mods_10_rust_rewrite}
-PIN=0a875da91dbb0fdcb7ba8c42c11341aa229af51a
+PIN=11cd4438f756aa5ed1fb90802dfde0cf7a9e38be
 MIXINS=e59da9094f0c2fdda6c627fe9eff22dec6a906f0
 PIN8=${PIN:0:7}
 MODS="modern_industrialization industrialization_overdrive"
@@ -32,11 +32,12 @@ OUT=$E2E_ROOT/$PIN8/$NAME
 CONTROL=$E2E_ROOT/$PIN8/control
 LAUNCHER=$CAMPAIGN/ports/_shared/bin/launcher-0.2.92/horizon-launcher
 VERSIONS=$E2E_ROOT/root/data/horizon-launcher/versions
-TAG_NIGHTLY=nightly-2026-11-20-$PIN8
+TAG_NIGHTLY=nightly-2026-12-06-$PIN8
 RES=$VERSIONS/$TAG_NIGHTLY/.local/horizon-client/26.3
 
 launcher() {
     env XDG_DATA_HOME=$E2E_ROOT/root/data XDG_CONFIG_HOME=$E2E_ROOT/root/config \
+        HORIZON_SDK_BASE=$CAMPAIGN/ports/_shared/sdk/11cd443/channel \
         HOME=$E2E_ROOT/root/home "$LAUNCHER" "$@"
 }
 

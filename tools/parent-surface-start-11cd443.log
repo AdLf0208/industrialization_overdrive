@@ -1,0 +1,84 @@
+parent tree: ports/modern_industrialization (ledger status: ported-partial)
+SDK:         ports/_shared/sdk/0a875da/crates (pin 0a875da)
+
+symbol                                                                   required present  found
+----------------------------------------------------------------------------------------------------------------------
+modern_industrialization:assembler                                       yes      ABSENT   
+modern_industrialization:electronic_circuit                              yes      ABSENT   
+modern_industrialization:advanced_machine_hull                           yes      ABSENT   
+modern_industrialization:bronze_plated_bricks                            yes      present  ports/modern_industrialization/src/runtime.rs
+modern_industrialization:coke_oven                                       yes      present  ports/modern_industrialization/src/runtime.rs
+modern_industrialization:cupronickel_wire_magnetic                       yes      ABSENT   
+modern_industrialization:solid_titanium_machine_casing                   yes      ABSENT   
+modern_industrialization:titanium_machine_casing_pipe                    yes      ABSENT   
+modern_industrialization:processing_unit                                 yes      ABSENT   
+modern_industrialization:large_advanced_motor                            yes      ABSENT   
+modern_industrialization:advanced_motor                                  yes      ABSENT   
+modern_industrialization:digital_circuit                                 yes      ABSENT   
+modern_industrialization:turbo_upgrade                                   yes      ABSENT   
+modern_industrialization:overdrive_module                                yes      ABSENT   
+modern_industrialization:sodium_battery                                  yes      ABSENT   
+modern_industrialization:diesel_mining_drill                             yes      ABSENT   
+modern_industrialization:diesel_chainsaw                                 yes      ABSENT   
+modern_industrialization:cupronickel_coil                                yes      present  ports/modern_industrialization/src/runtime.rs
+modern_industrialization:kanthal_coil                                    yes      present  ports/modern_industrialization/src/runtime.rs
+modern_industrialization:fusion_reactor                                  yes      ABSENT   
+modern_industrialization:creosote                                        yes      present  ports/modern_industrialization/data/modern_industrialization/recipe/coke_oven/coke.json
+modern_industrialization:cryofluid                                       yes      ABSENT   
+modern_industrialization:machine                                         yes      ABSENT   
+multiblock shell (ShapeTemplate / SimpleMember / HatchFlags)             yes      ABSENT   
+any multiblock surface at all                                            yes      present  ports/modern_industrialization/horizon-mod.toml
+hatches (HatchTypes / HatchBlockEntity) in the parent                    yes      present  ports/modern_industrialization/horizon-mod.toml
+coil-keyed batch tier of the parent (data map on a parent block)         yes      present  ports/modern_industrialization/src/runtime.rs
+MachineRecipeType / ProxyableMachineRecipeType in the parent             yes      ABSENT   
+a mod-registered *machine* recipe kind in the SDK                        yes      ABSENT   
+the parent's upgrade slot (UpgradeComponent / SlotPanel)                 yes      ABSENT   
+the parent's DynamicToolItem                                             yes      ABSENT   
+a player's block break speed is hookable in the SDK (present: the vajra' —        present  ports/_shared/sdk/0a875da/crates/horizon-mod-api/generated/wire_guest_generated.rs
+a client->server action path for a keybind                               yes      ABSENT   
+the parent's shape matching the builder walks                            yes      present  ports/modern_industrialization/horizon-mod.toml
+a mod may declare a tank-only fluid of its own                           —        present  ports/_shared/sdk/0a875da/crates/horizon-mod-api/generated/wire_guest_generated.rs
+
+the add-on's own use of the same names (provenance, not a verdict; the jar
+holds data/assets only, so a Java-only name such as `HatchTypes` has 0 jar hits
+by construction — FINDINGS.md cites the class that uses it):
+  multiblock shell (ShapeTemplate / SimpleMember / HatchFlags) — the add-on's own use of i 7 file(s)
+  any multiblock surface at all — the add-on's own use of it                               0 file(s)
+  hatches (HatchTypes / HatchBlockEntity) in the parent — the add-on's own use of it       0 file(s)
+  coil-keyed batch tier of the parent (data map on a parent block) — the add-on's own use  3 file(s)
+  MachineRecipeType / ProxyableMachineRecipeType in the parent — the add-on's own use of i 0 file(s)
+  a mod-registered *machine* recipe kind in the SDK — the add-on's own use of it           0 file(s)
+  the parent's upgrade slot (UpgradeComponent / SlotPanel) — the add-on's own use of it    1 file(s)
+  the parent's DynamicToolItem — the add-on's own use of it                                0 file(s)
+  a player's block break speed is hookable in the SDK (present: the vajra's speed modes ar 0 file(s)
+  a client->server action path for a keybind — the add-on's own use of it                  0 file(s)
+  the parent's shape matching the builder walks — the add-on's own use of it               0 file(s)
+  a mod may declare a tank-only fluid of its own — the add-on's own use of it              0 file(s)
+
+required: 33; present: 9; ABSENT: 24
+
+BLOCKED on:
+  - modern_industrialization:assembler  (recipe type + item: vajra, multi_processing_array)
+  - modern_industrialization:electronic_circuit  (terminal + upgrade_stacker + pyrolyse_oven recipes)
+  - modern_industrialization:advanced_machine_hull  (pyrolyse_oven recipe)
+  - modern_industrialization:cupronickel_wire_magnetic  (pyrolyse_oven recipe)
+  - modern_industrialization:solid_titanium_machine_casing  (multi_processing_array shell + recipe)
+  - modern_industrialization:titanium_machine_casing_pipe  (multi_processing_array shell)
+  - modern_industrialization:processing_unit  (multi_processing_array recipe)
+  - modern_industrialization:large_advanced_motor  (multi_processing_array recipe)
+  - modern_industrialization:advanced_motor  (vajra recipe)
+  - modern_industrialization:digital_circuit  (vajra recipe)
+  - modern_industrialization:turbo_upgrade  (vajra recipe + batch upgrade slot)
+  - modern_industrialization:overdrive_module  (vajra recipe)
+  - modern_industrialization:sodium_battery  (vajra recipe)
+  - modern_industrialization:diesel_mining_drill  (vajra recipe)
+  - modern_industrialization:diesel_chainsaw  (vajra recipe)
+  - modern_industrialization:fusion_reactor  (multi_processing_array blacklist tag)
+  - modern_industrialization:cryofluid  (vajra assembler fluid input (1,000 mB))
+  - modern_industrialization:machine  (block model loader (casing + overlay model))
+  - multiblock shell (ShapeTemplate / SimpleMember / HatchFlags)  (pyrolyse oven + multi processing array)
+  - MachineRecipeType / ProxyableMachineRecipeType in the parent  (pyrolyse oven)
+  - a mod-registered *machine* recipe kind in the SDK  (pyrolyse oven)
+  - the parent's upgrade slot (UpgradeComponent / SlotPanel)  (upgrade stacker)
+  - the parent's DynamicToolItem  (vajra)
+  - a client->server action path for a keybind  (multiblock builder)

@@ -108,8 +108,10 @@ rm -f "$SOCK"
 
 ctl() { "$CTL" --socket "$SOCK" "$@"; }
 say() { ctl chat "/$1" >/dev/null; }
-fail() { echo "FAIL: $*" >&2; ctl logs --lines 60 >&2 || true; exit 1; }
-on_error() { echo "FAIL: line $1: '$2' exited $?" >&2; ctl logs --lines 40 >&2 || true; }
+# The log dump goes first and the FAIL verdict last: check-slice.py reads the verdict in the
+# last 12 lines, and a 60-line dump after FAIL pushed it out of the window.
+fail() { ctl logs --lines 60 >&2 || true; echo "FAIL: $*" >&2; exit 1; }
+on_error() { ctl logs --lines 40 >&2 || true; echo "FAIL: line $1: '$2' exited $?" >&2; }
 trap 'on_error "$LINENO" "$BASH_COMMAND"' ERR
 
 cleanup() {
@@ -440,7 +442,9 @@ leg_e() {
     expect_oven $A_AT true 0 3
     feed "$A_AT" "7 100 0" "9 100 0" "$RUN_FE"
     ctl wait 40
-    expect_progress $A_AT 200 300
+    # Mid-run window: 40 ticks of the 160-tick run plus ctl-command latency (measured 287 and
+    # 325 at this pin); anything strictly between started and finished serves the freeze leg.
+    expect_progress $A_AT 150 450
     # Break one coil in a middle layer: (9,101,1) is offset [1,0,1].
     ctl command "setblock 9 101 1 minecraft:air" >/dev/null
     ctl wait 6
@@ -505,7 +509,10 @@ leg_f() {
             break
         fi
     done
-    { jq -r '.chat[]' <<<"$out" | grep -E "industrialization_overdrive|charcoal_from_logs|coke" || true; } | tee /dev/stderr
+    # Not `tee /dev/stderr`: that opens a second file description at offset 0 when stdout and
+    # stderr are the same redirected file, overwriting the head of the log with NULs.
+    { jq -r '.chat[]' <<<"$out" | grep -E "industrialization_overdrive|charcoal_from_logs|coke" || true; } \
+        | while IFS= read -r line; do printf '%s\n' "$line" >&2; done
     counts=$(jq -r '.chat[]' <<<"$out" | sed -nE 's/.*own ([0-9]+) \+ proxied ([0-9]+).*/\1 \2/p' | head -1)
     echo "  own/proxied = $counts"
     [ "$counts" = "1 2" ] \

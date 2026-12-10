@@ -9,7 +9,10 @@ files and from the public repository at `master` `ca57bf0` (the 1.14.0 tag is go
 remote: `git ls-remote --tags` lists only 1.15.0/1.15.1), analysis only — what was read and what
 it says is [`FINDINGS.md`](FINDINGS.md).
 
-Status: **0.1.2 — slice 1 ported and verified in game.** 0.1.1 fixed the first review's three
+Status: **0.1.3 — re-cut at pin `11cd443`, slice 1 re-proven in game; the Multi Processing Array
+stays `blocked(no-multiblock-input-surface)`** (parent-surface matrix re-run at start and end of the
+repin slice: 9/33 present, unchanged — see *Repin slice at 11cd443 (0.1.3)* below). **0.1.2 — slice 1
+ported and verified in game.** 0.1.1 fixed the first review's three
 points (the declared parent dependency, the output-room limit before the spend with a deferred
 completion, and the component-preserving hatch pump). **0.1.2 fixes the three points of review round
 two** (`NikitaMGrimm`, check confirmed green at `028c598339a9`): a hatch move is sized by the
@@ -376,7 +379,81 @@ leg reads `4 moved, 4 kept: 20 items, the limit (not the registered 64) decided 
 | the other four families | `blocked(<symbol>)` — see the family table |
 | the craft/assembler recipes, the guide book, the item tags | `not ported` — see the family table |
 
-Skills: superpowers/using-superpowers,brainstorming,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices,rust-review
+Skills: superpowers/using-superpowers,writing-plans,test-driven-development,systematic-debugging,verification-before-completion; BeautifulRust/rust-best-practices
+
+## Repin slice at 11cd443 (0.1.3)
+
+Re-cut from the retired pin `0a875da` (its SDK assets answer HTTP 404) to the campaign pin
+`11cd4438f756aa5ed1fb90802dfde0cf7a9e38be` + mixins `e59da909…` (`repin-port.sh --bump patch --apply`;
+manifest version 0.1.2 → 0.1.3, `Cargo.toml` matched). No Rust source changed — the additive pin move
+needed none: 36 unit tests, clippy `-D warnings` and fmt are green at `11cd443`, and
+`cargo horizon-mod check` counts 383 API items (was 382), same two pre-existing advisories
+(`ModContainer` safe, `ModEnergyBuffer` field-by-field). Package rebuilt twice remotely, `Cargo.lock`
+stripped with the local `zip -d` both times, the two stripped builds `cmp`-identical:
+**`industrialization_overdrive.hmod`, 57,464 B, SHA-256
+`fb492da4f871106a9c805a85e0cf4d65c4fe018f7376ddabb3db1afaa878a69d`**, 21 entries, no packed lock;
+`check` on the artifact and `fits --build 11cd443` both exit 0 ("11cd443 made for").
+
+**Parent-surface gate (the slice's stop condition), run at start and at end:**
+`python3 ports/industrialization_overdrive/tools/parent_surface.py` → exit 1, **required 33; present 9;
+ABSENT 24**, byte-identical matrices (`parent-surface-start.log` / `parent-surface-end.log` in
+`ports/_shared/evidence/industrialization_overdrive/repin-11cd443/`). The four ids the Multi Processing
+Array needs are still absent from the parent port (re-cut in parallel at 0.2.4):
+`modern_industrialization:solid_titanium_machine_casing`, `:titanium_machine_casing_pipe`,
+`:processing_unit`, `:large_advanced_motor` — all ABSENT at both runs. So per the brief the slice is
+the re-cut plus a re-proof of the existing oven legs, and the MPA family stays
+**`blocked(no-multiblock-input-surface)`**. No MPA code was started.
+
+**In-game re-proof at 11cd443** (two-package launcher build `native-11cd443-d264b6bfaeed`, parent
+0.2.4 + this 0.1.3, `Compiling … (1 of 2)` / `(2 of 2)`): legs A–L all pass — shell forms at 33
+members with `own 1 + proxied 2`, the jar recipe spends exactly 12,800 FE for 5 charcoal, the
+12,780 FE short-fill differential makes nothing, a broken coil freezes the run at 337/1000 and the
+repaired shell finishes it, the kanthal tier pays 9,000 FE for one coke, and legs I/J/K/L (output
+room, component pump, effective-limit move, two-result refusal) hold.
+`e2e-default.log` ends `PASS … EXIT:0`; `SELFTEST=1` inverts leg E to
+`FAIL: SELFTEST: the frozen run did not advance (expected this failure) EXIT:1`
+(`e2e-selftest-freeze.log`); the unmodded control game fails at the first placement
+(`expected industrialization_overdrive:pyrolyse_oven at 8,101,0, got 'minecraft:air'`, `EXIT:1`,
+`e2e-control.log`).
+
+Two harness-only fixes in `tools/e2e.sh` (tools are not packed; package bytes unaffected):
+leg E's mid-run progress window widened 200–300 → 150–450 after measuring 287 on the first
+11cd443 run and 325 on the second (40 ticks of the 160-tick run plus `ctl` latency; the freeze
+assertion itself stays an exact equality), and leg F's `tee /dev/stderr` replaced with a
+stderr loop — `tee /dev/stderr` opens a second file description at offset 0 when stdout and
+stderr are the same redirected file and overwrote the log head with a ~15 KB NUL hole
+(measured: 15,444 NUL bytes, legs A–H destroyed, PASS present). `fail()`/`on_error()` also now
+dump the ctl log before printing the FAIL verdict, so the verdict stays inside `check-slice.py`'s
+last-12-lines window; the SELFTEST and control legs were re-run after that change. `tools/build-two-mod.sh` now
+pins `11cd443` and passes `HORIZON_SDK_BASE=…/sdk/11cd443/channel` to the launcher (without it
+native-build answers "The mod tools for the Dec 6 update were refused: missing SDK assets:
+runtime-x86_64-unknown-linux-gnu.tar.xz").
+
+| Step | Command | Result |
+|---|---|---|
+| parent-surface matrix (start + end) | `python3 ports/industrialization_overdrive/tools/parent_surface.py` | exit 1, **9/33 present**, matrices identical — `repin-11cd443/parent-surface-start.log`, `…-end.log` |
+| unit / clippy / fmt (remote) | `build-slot.sh run --step test -- cargo test --offline && cargo clippy --offline --all-targets -- -D warnings && cargo fmt --check` | **36 passed**, 0 warnings, clean, exit 0 — `repin-11cd443/sdk-test.log` |
+| SDK source check (remote) | `build-slot.sh run --step check -- cargo horizon-mod check` (`HORIZON_SDK_BASE` exported) | exit 0, 383 API items, made for 11cd443 — `repin-11cd443/sdk-check.log` |
+| package build ×2 (remote), lock strip (local) | `cargo horizon-mod build` twice, `zip -d Cargo.lock` on each, `cmp` | byte-identical, 57,464 B, SHA-256 `fb492da4…a69d`, 21 entries — `repin-11cd443/sdk-build.log`, `sdk-build-2.log` |
+| artifact check + fits (local slot) | `cargo horizon-mod check <hmod> && cargo horizon-mod fits <hmod> --build 11cd443` | exit 0, "11cd443 made for" — `repin-11cd443/sdk-check-artifact.log` |
+| two-package game build (local slot) | `build-two-mod.sh rebuild` | `native-11cd443-d264b6bfaeed`, both mods compile, exit 0 — `repin-11cd443/launcher-build.log` |
+| in-game default | `build-slot.sh run --step e2e` (local; game leg) `tools/e2e.sh` | legs A–L, **PASS + EXIT:0** — `repin-11cd443/e2e-default.log` |
+| in-game SELFTEST | `SELFTEST=1 tools/e2e.sh` | **FAIL + EXIT:1** at the freeze inversion — `repin-11cd443/e2e-selftest-freeze.log` |
+| in-game control | `GAME=$CONTROL_GAME tools/e2e.sh` | **FAIL + EXIT:1**, oven id unknown — `repin-11cd443/e2e-control.log` |
+| package gate | `python3 ports/tools/verify-sdk-package.py industrialization_overdrive` | 1/1 (note: it reads the pre-repin root evidence logs for test/clippy/fits) |
+| recipe types | `python3 ports/tools/check-recipe-types.py industrialization_overdrive` | ok |
+
+Compile steps (test/clippy/check/build) ran on the remote runner; the artifact `check`/`fits`,
+the two-package launcher build and the game legs ran locally (`BUILD_LOCAL=1`) because they name
+local absolute paths (SDK channel, launcher cache, exported game) that do not exist on the remote
+box — the first remote e2e attempt failed with `missing horizon-ctl: /home/deepseek/atm10/…`
+(EXIT:1, discarded).
+
+## Changelog
+
+- **0.1.3** — re-cut at pin `11cd443` (was `0a875da`); no behaviour change. Package 57,464 B,
+  SHA-256 `fb492da4f871106a9c805a85e0cf4d65c4fe018f7376ddabb3db1afaa878a69d`. MPA re-checked and
+  still `blocked(no-multiblock-input-surface)`.
 
 ## Verification
 
@@ -476,7 +553,9 @@ The next slice is the **Multi Processing Array**, the mod's second machine.
   matrix's four still-absent ids it needs: `solid_titanium_machine_casing`,
   `titanium_machine_casing_pipe`, `processing_unit`, `large_advanced_motor`. Until the parent ships
   them nothing can be built, so the row stays blocked; re-run `tools/parent_surface.py` at every new
-  pin and start the slice the moment they are present.
+  pin and start the slice the moment they are present. **Re-checked at `11cd443` (0.1.3 slice, start
+  and end runs): still 9/33 present, all four ids ABSENT — the MPA slice remains
+  `blocked(no-multiblock-input-surface)`; re-run the matrix when the parent next lands a slice.**
 - **Why it fits the tier:** it is a `machines`/multiblock feature of the same shape as this one —
   a 3×3×4 shell of the parent's casing around a controller, hatches, and a tick — so this slice's
   `match_shape`, `Hatch`, `Slots` and pump are the framework it needs. What it adds is a run that
