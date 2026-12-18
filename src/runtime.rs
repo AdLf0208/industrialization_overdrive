@@ -2396,4 +2396,88 @@ mod tests {
         // The stack's own limit is what a slot holds, not the constant.
         assert!(!stores_all(&[None], &[("a", 17)], |_| 16));
     }
+
+    #[test]
+    fn the_carried_craft_recipe_is_the_jars_and_every_glyph_has_a_key() {
+        // The jar's `machines/pyrolyse_oven/craft.json`, carried as data: a shaped 3x3
+        // recipe whose every pattern glyph is a key, whose five keys are the parent
+        // items the in-game leg gives, and whose only result is this package's oven.
+        let text = include_str!(
+            "../data/industrialization_overdrive/recipe/machines/pyrolyse_oven/craft.json"
+        );
+        let Some(Json::Object(fields)) = parse_json(text) else {
+            panic!("the carried craft recipe is not one JSON object");
+        };
+        let field = |name: &str| {
+            fields
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.clone())
+        };
+        assert_eq!(
+            field("type"),
+            Some(Json::Word("minecraft:crafting_shaped".to_owned())),
+            "the jar's own recipe type"
+        );
+        let Some(Json::Object(key)) = field("key") else {
+            panic!("the carried recipe has no key table");
+        };
+        let Some(Json::Array(pattern)) = field("pattern") else {
+            panic!("the carried recipe has no pattern");
+        };
+        let rows: Vec<String> = pattern
+            .iter()
+            .map(|row| match row {
+                Json::Word(row) => row.clone(),
+                other => panic!("a pattern row is not a word: {other:?}"),
+            })
+            .collect();
+        assert_eq!(rows, ["MCM", "OHO", "BCB"], "the jar's exact pattern");
+        for glyph in rows.iter().flat_map(|row| row.chars()) {
+            assert!(
+                key.iter()
+                    .any(|(name, _)| name.chars().eq(std::iter::once(glyph))),
+                "pattern glyph '{glyph}' has no key: that recipe could never match"
+            );
+        }
+        let expected = [
+            ("B", "modern_industrialization:bronze_plated_bricks"),
+            ("C", "modern_industrialization:electronic_circuit"),
+            ("H", "modern_industrialization:advanced_machine_hull"),
+            ("M", "modern_industrialization:cupronickel_wire_magnetic"),
+            ("O", "modern_industrialization:coke_oven"),
+        ];
+        assert_eq!(key.len(), expected.len(), "the jar's five keys");
+        for (glyph, item) in expected {
+            let entry = key
+                .iter()
+                .find(|(name, _)| name == glyph)
+                .map(|(_, value)| value.clone());
+            assert_eq!(
+                entry,
+                Some(Json::Object(vec![(
+                    "item".to_owned(),
+                    Json::Word(item.to_owned())
+                )])),
+                "key {glyph}"
+            );
+        }
+        let Some(Json::Object(result)) = field("result") else {
+            panic!("the carried recipe has no result");
+        };
+        let result_field = |name: &str| {
+            result
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.clone())
+        };
+        assert_eq!(
+            result_field("id"),
+            Some(Json::Word(
+                "industrialization_overdrive:pyrolyse_oven".to_owned()
+            )),
+            "the recipe makes this package's oven"
+        );
+        assert_eq!(result_field("count"), Some(Json::Number(1.0)), "one oven");
+    }
 }

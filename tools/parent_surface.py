@@ -28,12 +28,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 PARENT = ROOT / "ports/modern_industrialization"
-# At pin `0a875da` the SDK ships its api-source unpacked as `crates/` (the
-# `0b14f8a` slice kept a copy at `api-source/crates`); use whichever exists.
+# The campaign pin's SDK store ships its api-source unpacked as `crates/`
+# (`ports/_shared/sdk/<pin7>/crates`); the older layout kept a copy at
+# `api-source/crates`. Use whichever exists.
+PIN = "7ec3f5b"
 SDK = next(
-    (p for p in (ROOT / "ports/_shared/sdk/0a875da/crates",
-                 ROOT / "ports/_shared/sdk/0a875da/api-source/crates") if p.is_dir()),
-    ROOT / "ports/_shared/sdk/0a875da/crates",
+    (p for p in (ROOT / f"ports/_shared/sdk/{PIN}/crates",
+                 ROOT / f"ports/_shared/sdk/{PIN}/api-source/crates") if p.is_dir()),
+    ROOT / f"ports/_shared/sdk/{PIN}/crates",
 )
 UPSTREAM = ROOT / "ports/_shared/upstream/industrialization_overdrive"
 
@@ -187,7 +189,7 @@ def main() -> int:
                           "own_use": own, "blocked": bool(missing)}, indent=1))
     else:
         print(f"parent tree: {PARENT.relative_to(ROOT)} (ledger status: ported-partial)")
-        print(f"SDK:         {SDK.relative_to(ROOT)} (pin 0a875da)\n")
+        print(f"SDK:         {SDK.relative_to(ROOT)} (pin {PIN})\n")
         print(f"{'symbol':72} {'required':8} {'present':8} found")
         print("-" * 118)
         for row in rows:
