@@ -2402,6 +2402,9 @@ mod tests {
         // The jar's `machines/pyrolyse_oven/craft.json`, carried as data: a shaped 3x3
         // recipe whose every pattern glyph is a key, whose five keys are the parent
         // items the in-game leg gives, and whose only result is this package's oven.
+        // Each key is a plain item string: the pin's ingredient reader treats an
+        // object as a *typed* compound ingredient, so the jar's `{"item": ...}`
+        // form never loads there - the in-game leg proves the adapted shape.
         let text = include_str!(
             "../data/industrialization_overdrive/recipe/machines/pyrolyse_oven/craft.json"
         );
@@ -2453,14 +2456,7 @@ mod tests {
                 .iter()
                 .find(|(name, _)| name == glyph)
                 .map(|(_, value)| value.clone());
-            assert_eq!(
-                entry,
-                Some(Json::Object(vec![(
-                    "item".to_owned(),
-                    Json::Word(item.to_owned())
-                )])),
-                "key {glyph}"
-            );
+            assert_eq!(entry, Some(Json::Word(item.to_owned())), "key {glyph}");
         }
         let Some(Json::Object(result)) = field("result") else {
             panic!("the carried recipe has no result");
