@@ -75,11 +75,12 @@ set -Eeuo pipefail
 export LC_ALL=C
 
 CLONE=${CLONE:-$PWD}
-PORT=${PORT:-${CLONE}}
+PORT=${PORT:-$CLONE}
 RES=${RES:-${HORIZON_RES:-/home/adlf/Desktop/horizon/.local/horizon-client/26.3}}
 # `/tmp` is a 7.5 GB tmpfs; the two-mod builder exports a scratch root on /home.
 E2E_TMP=${E2E_TMP:-/tmp/opencode}
 SOCK=${SOCK:-$E2E_TMP/industrialization_overdrive-e2e.sock}
+SHOT_DIR=${SHOT_DIR:-$E2E_TMP/industrialization_overdrive-shots}
 GAME=${GAME:-}
 CONTROL_GAME=${CONTROL_GAME:-}
 CTL=${CTL:-$PORT/target/horizon-cargo/fast/horizon-ctl}
@@ -125,13 +126,13 @@ ctl() { "$CTL" --socket "$SOCK" "$@"; }
 say() { ctl chat "/$1" >/dev/null; }
 # The log dump goes first and the FAIL verdict last: check-slice.py reads the verdict in the
 # last 12 lines, and a 60-line dump after FAIL pushed it out of the window.
-fail() { ctl logs --lines 60 >&2 || true; echo "FAIL: $*" >&2; exit 1; }
+fail() { timeout 30 "$CTL" --socket "$SOCK" logs --lines 60 >&2 || true; echo "FAIL: $*" >&2; exit 1; }
 on_error() { ctl logs --lines 40 >&2 || true; echo "FAIL: line $1: '$2' exited $?" >&2; }
 trap 'on_error "$LINENO" "$BASH_COMMAND"' ERR
 
 cleanup() {
     local status=$?
-    ctl quit >/dev/null 2>&1 || true
+    timeout 30 "$CTL" --socket "$SOCK" quit >/dev/null 2>&1 || true
     sleep 1
     if [ "$KEEP" = 1 ]; then
         echo "kept scratch: $SCRATCH" >&2
@@ -143,13 +144,17 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# `--offscreen`, not `--headless`: leg O clicks the crafting table's grid
+# slots, and a slot click needs the screen's rendered layout (actuallyadditions'
+# measured note: under `--headless` it answers "no renderer yet"). Nothing else
+# in the scenario depends on the renderer.
 launch() { # launch [WORLD]
     local world=${1:-$WORLD}
     rm -f "$SOCK"
     cd "$SCRATCH"
     echo "  launch: the launcher-built game carries modern_industrialization + industrialization_overdrive" >&2
     "$CTL" --socket "$SOCK" launch --game "$GAME" --world "$world" --seed 20261105 --creative \
-        --headless --wait --resources "$RES" >/dev/null
+        --offscreen --wait --resources "$RES" >/dev/null
     ctl wait-ready 120
     ctl wait 40
 }
@@ -892,12 +897,12 @@ leg_o() {
     ctl tp 20.5 100 22.5 >/dev/null
     ctl wait 10
     if inverts craft; then
-        if python3 "$PORT/tools/craft_check.py" "$SOCK" "$CTL" 20 100 20 craft; then
-            fail "SELFTEST=craft: the inverted craft check passed (it must fail)"
+        if SHOT_DIR="$SHOT_DIR" python3 "$PORT/tools/craft_check.py" "$SOCK" "$CTL" 20 100 20 craft; then
+            fail "SELFTEST: the crafting table made the oven (selftest: must fail)"
         fi
-        echo "  SELFTEST: the craft assertion failed as the inversion demands"
+        fail "SELFTEST=craft: the table did not make the oven, so the inversion proved nothing"
     else
-        python3 "$PORT/tools/craft_check.py" "$SOCK" "$CTL" 20 100 20 0 \
+        SHOT_DIR="$SHOT_DIR" python3 "$PORT/tools/craft_check.py" "$SOCK" "$CTL" 20 100 20 0 \
             || fail "the crafting-table check failed"
     fi
 }

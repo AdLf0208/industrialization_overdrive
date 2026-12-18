@@ -12,21 +12,27 @@ opens the table, places them at the pattern's positions (MCM/OHO/BCB, slots
 3. the differential: the same placement with one `electronic_circuit` swapped
    for a stick makes nothing - it is the recipe that matched, not the items.
 
+With SHOT_DIR set, the frame showing the result in the crafting table is saved
+there (the pin renders only offscreen, which is why the harness launches with
+`--offscreen`).
+
 The mode argument inverts the positive assertion for a SELFTEST run:
 
   craft_check.py SOCK CTL X Y Z 0       # the real assertions
-  craft_check.py SOCK CTL X Y Z craft   # inverted: the oven must NOT be made
+  craft_check.py SOCK CTL X Y Z craft   # inverted: exit 0 iff the oven WAS made
 
-In the inverted mode the table is expected to make the oven, and when it does
-the script reports `FAIL: SELFTEST: ... (expected this failure)` and exits 1 -
-the harness's fail-capability proof for this leg. Exits 1 on any mismatch.
+In the inverted mode the table is expected to make the oven; the harness then
+reports the SELFTEST failure itself. Exits 1 on any mismatch, and every ctl
+call is bounded (a wedged game fails the leg instead of hanging it).
 """
 import json
+import os
 import subprocess
 import sys
 
 GRID = list(range(100, 109))  # the 3x3 grid, row-major
 RESULT = 200
+CALL_TIMEOUT_S = 120  # a wedged game must fail the leg, not hang the run
 
 # The jar's pattern MCM/OHO/BCB: each glyph and the slots it occupies.
 PLACEMENT = {
@@ -51,9 +57,15 @@ OVEN = "industrialization_overdrive:pyrolyse_oven"
 def main():
     sock, ctl, x, y, z = sys.argv[1:6]
     mode = sys.argv[6] if len(sys.argv) > 6 else "0"
+    shot_dir = os.environ.get("SHOT_DIR", "")
 
     def run(*args):
-        out = subprocess.run([ctl, "--socket", sock, *args], text=True, capture_output=True)
+        print(f"  ctl {' '.join(args)}", file=sys.stderr)
+        try:
+            out = subprocess.run([ctl, "--socket", sock, *args], text=True,
+                                 capture_output=True, timeout=CALL_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            raise SystemExit(f"ctl {' '.join(args)} timed out after {CALL_TIMEOUT_S}s")
         try:
             return json.loads(out.stdout)
         except json.JSONDecodeError:
@@ -81,6 +93,10 @@ def main():
         raise SystemExit(f"missing ingredient {item} in the inventory: {slots()}")
 
     def open_table():
+        # A non-block in the selected hand: right-clicking the table while holding
+        # a block would place it beside the table instead of opening the menu.
+        run("give", "minecraft:stick", "1")
+        run("select", "minecraft:stick")
         run("look-at-block", x, y, z)
         wait()
         run("interact", x, y, z)
@@ -110,7 +126,7 @@ def main():
         try:
             run("close")
         except SystemExit:
-            pass
+            pass  # no menu was open
         wait(3)
         run("command", "clear @s")
         for item, count in items:
@@ -140,16 +156,20 @@ def main():
     got = result()
     print("the jar's pattern ->", json.dumps(got))
     if mode == "craft":
-        if got and got.get("item") == OVEN:
-            print(f"FAIL: SELFTEST: the crafting table made the oven (expected this failure)",
-                  file=sys.stderr)
-            raise SystemExit(1)
-        print("SELFTEST: the table did not make the oven - as the inversion demands")
         run("close")
-        return
+        if got and got.get("item") == OVEN:
+            print("the inverted assertion is hit: the table made the oven")
+            return
+        print(f"the table did not make the oven: {got}")
+        raise SystemExit(1)
     if not got or got.get("item") != OVEN or got.get("count") != 1:
         failures.append(f"the jar's pattern did not craft one {OVEN}: {got}")
     else:
+        if shot_dir:
+            os.makedirs(shot_dir, exist_ok=True)
+            shot = os.path.join(shot_dir, "io-craft-result.png")
+            run("screenshot", shot)
+            print("screenshot:", shot)
         take_result()
         counts = run("inventory").get("counts", {})
         if counts.get(OVEN) != 1:
@@ -174,7 +194,6 @@ def main():
         failures.append(f"the wrong ingredient still crafted {got['item']}")
 
     run("close")
-    wait(3)
     if failures:
         for failure in failures:
             print(f"FAIL: {failure}", file=sys.stderr)
