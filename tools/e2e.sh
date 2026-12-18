@@ -74,8 +74,8 @@
 set -Eeuo pipefail
 export LC_ALL=C
 
-CLONE=${CLONE:-$PWD}
-PORT=${PORT:-$CLONE}
+CLONE=/home/adlf/Desktop/all_the_mods_10_rust_rewrite
+PORT=$CLONE/ports/industrialization_overdrive
 RES=${RES:-${HORIZON_RES:-/home/adlf/Desktop/horizon/.local/horizon-client/26.3}}
 # `/tmp` is a 7.5 GB tmpfs; the two-mod builder exports a scratch root on /home.
 E2E_TMP=${E2E_TMP:-/tmp/opencode}

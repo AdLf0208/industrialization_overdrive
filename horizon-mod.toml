@@ -1,6 +1,6 @@
 id = "industrialization_overdrive"
 name = "Industrialization Overdrive"
-version = "0.1.4"
+version = "0.1.5"
 description = """A port of Industrialization Overdrive for Horizon: the Pyrolyse Oven, the mod's electric
 upgrade of its parent's coke oven. The oven is a 3x3x4 multiblock built from Modern Industrialization's
 bronze-plated bricks and a coil: the front and back layers are 17 casing positions that may hold an item,
