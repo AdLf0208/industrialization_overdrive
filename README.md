@@ -33,9 +33,12 @@ recipe that would make **two distinct items** is refused: the oven's output is o
 whole result could not be stored atomically, and nothing is spent on it.
 
 The ore-processing by-product (creosote) is **not** produced yet: Horizon cannot store another
-mod's fluid in a block-entity tank at this version, so that output is dropped. The oven has no
-crafting recipe in this version either — three of its ingredients are parent items the parent port
-does not ship yet — so in survival you cannot build it for now.
+mod's fluid in a block-entity tank at this version, so that output is dropped. The oven **is**
+craftable now: the jar's own shaped recipe (`MCM/OHO/BCB` - electronic circuits, coke ovens, an
+advanced machine hull, cupronickel wire and bronze-plated bricks) is carried in this package and
+runs in a crafting table; its parent-machine (`assembler`) variant is not carried, because the
+parent's assembler only runs its own compiled-in rows and never reads another package's recipe
+file.
 
 ## Commands
 

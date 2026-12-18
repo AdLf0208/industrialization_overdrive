@@ -11,6 +11,7 @@ What comes from where:
   `PyrolyseOvenBlockEntity.initTiers`, the tier data map, the recipe file and the parent's block
   semantics, as `FINDINGS.md` records. No Java was translated.
 - **Data** (`data/industrialization_overdrive/recipe/pyrolyse_oven/charcoal_from_logs.json`,
+  `data/industrialization_overdrive/recipe/machines/pyrolyse_oven/craft.json`,
   `data/industrialization_overdrive/loot_table/blocks/pyrolyse_oven.json`): the jar's own files,
   carried as data.
 - **Textures** (`assets/industrialization_overdrive/textures/block/machines/pyrolyse_oven/*.png`):
