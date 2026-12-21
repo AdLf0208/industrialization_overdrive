@@ -68,7 +68,7 @@ env:
   # Override per dispatch (survives `gh-slice.sh prepare`, which re-writes this
   # file from the template): gh workflow run test-pipeline.yml \
   #   --ref test/github-actions-industrialization_overdrive -f selftest_name=block-ancientleaves-empty
-  SELFTEST_NAME: "${{ github.event.inputs.selftest_name || '1' }}"
+  SELFTEST_NAME: "${{ github.event.inputs.selftest_name || 'craft' }}"
   CONFIGURED: "${{ github.event.inputs.configured || '0' }}"
   BUILD_PACKAGE_IF_MISSING: "false" # ADAPT: "true" only if tools/e2e.sh hard-requires a root <mod>.hmod (botanypots lesson: published repos carry none)
   LAUNCHER_VERSION: "0.2.110"
@@ -238,6 +238,13 @@ jobs:
           echo "CMP_EXIT:$cmp_code"
           { [ "$sha1" = "$sha2" ] && [ "$cmp_code" -eq 0 ] && [ -n "$sha1" ]; } || { echo "::error::package builds differ (build1=$sha1 build2=$sha2 cmp=$cmp_code)"; exit 1; }
           cp -a "$hmod" "package/$MOD_ID.hmod"
+          # This package declares a parent dependency, so the packer adds a Cargo.lock
+          # (pin finding 7). The launcher builds a dependent against the game's lock,
+          # never a mod's, and verify-sdk-package refuses a packed one: strip it.
+          if unzip -l "package/$MOD_ID.hmod" | grep -qE ' Cargo\.lock$'; then
+            zip -q -d "package/$MOD_ID.hmod" Cargo.lock
+            echo "stripped Cargo.lock from the delivered package"
+          fi
           size=$(stat -c %s "package/$MOD_ID.hmod")
           sha=$(sha256sum "package/$MOD_ID.hmod" | cut -d' ' -f1)
           {
@@ -490,12 +497,29 @@ jobs:
           key: pinlauncher-${{ env.SDK_PIN }}-v1
           restore-keys: |
             pinlauncher-${{ env.SDK_PIN }}-
+      # Two-package bundle: the machines' shells are made of modern_industrialization's blocks,
+      # so the game must carry both packages, both naming the same pin (the launcher refuses a
+      # mixed game). The parent comes from its author repo at the same pin; this port is the
+      # checkout.
+      - name: Assemble the two-package bundle (this port + modern_industrialization at the same pin)
+        run: |
+          bundle="$E2E_ROOT/bundle"
+          rm -rf "$bundle"; mkdir -p "$bundle"
+          git clone --quiet --depth 1 --branch test/github-actions-modern_industrialization \
+            https://github.com/AdLf0208/modern_industrialization.git "$bundle/modern_industrialization"
+          parent_pin=$(python3 -c "import tomllib;print(tomllib.load(open('$bundle/modern_industrialization/horizon-mod.toml','rb'))['native']['horizon'])")
+          [ "$parent_pin" = "$SDK_PIN" ] || { echo "::error::parent pin $parent_pin != this port's $SDK_PIN"; exit 1; }
+          rsync -a --exclude .git --exclude target --exclude .horizon --exclude .github --exclude .circleci \
+            --exclude .minecraft --exclude .launcher-bin --exclude .launcher-pinbuilt --exclude .sdk-cache \
+            --exclude '*.hmod' --exclude Cargo.lock --exclude e2e-shots "$PWD/" "$bundle/industrialization_overdrive/"
+          echo "bundle:"; ls "$bundle"
+          for m in "$bundle"/*/; do grep -E '^(id|version) ' "$m/horizon-mod.toml" | head -2; done
       - name: native-build, released launcher (sets calls_refused on SDK calls refusal)
         id: nativebuild
         shell: bash
         run: |
           set +e
-          timeout 2400 "$LAUNCHER" native-build "$PWD" --instance e2e --trust-native-code --json > "$RUNNER_TEMP/native-build.log" 2>&1
+          timeout 2400 "$LAUNCHER" native-build "$E2E_ROOT/bundle" --instance e2e --trust-native-code --json > "$RUNNER_TEMP/native-build.log" 2>&1
           code=$?
           tail -n 30 "$RUNNER_TEMP/native-build.log"
           echo "EXIT:$code" | tee -a "$RUNNER_TEMP/native-build.log"
@@ -552,7 +576,7 @@ jobs:
         shell: bash
         run: |
           set +e
-          timeout 2400 "$PWD/.launcher-pinbuilt/horizon-launcher" native-build "$PWD" --instance e2e --trust-native-code --json > "$RUNNER_TEMP/native-build-pinbuilt.log" 2>&1
+          timeout 2400 "$PWD/.launcher-pinbuilt/horizon-launcher" native-build "$E2E_ROOT/bundle" --instance e2e --trust-native-code --json > "$RUNNER_TEMP/native-build-pinbuilt.log" 2>&1
           code=$?
           tail -n 30 "$RUNNER_TEMP/native-build-pinbuilt.log"
           echo "EXIT:$code" | tee -a "$RUNNER_TEMP/native-build-pinbuilt.log"
@@ -567,6 +591,7 @@ jobs:
           d = json.load(open(sys.argv[1]))
           assert d.get('horizon') == sys.argv[2], d.get('horizon')
           assert any(m.get('id') == sys.argv[3] for m in d.get('mods', [])), d
+          assert any(m.get('id') == 'modern_industrialization' for m in d.get('mods', [])), d
           assert not d.get('left_out'), d.get('left_out')
           print('native-mods.json OK:', d.get('horizon', '')[:7], [m.get('id') for m in d.get('mods', [])])
           PYEOF
