@@ -51,21 +51,45 @@
 #     coke-oven row (bamboo -> charcoal AND coke) into an empty output slot starts nothing, takes
 #     no input and spends no energy; the same row rewritten with one result runs and pays its
 #     1,600 FE (`SELFTEST=outputs` inverts the refusal).
+#  M  a world save + relaunch keeps a formed oven pumping: after the reload (no `block_changed`
+#     fires) a fresh stack in the input hatch still reaches the controller, which only
+#     `block_entity_on_load` can arrange (`SELFTEST=reload` inverts it).
+#  N  a fluid hatch is a shell member like the item and energy ones: a fresh oven with
+#     `bronze_fluid_input_hatch` in a casing position forms (`formed true, missing 0, hatches 3`)
+#     and `info` names it in the layout; breaking it reads `formed false, missing 1` and drops it
+#     from the layout; restoring it re-forms (`SELFTEST=fluid` inverts the formed assertion).
+#  O  the jar's shaped craft recipes are carried and the crafting table runs them:
+#     given exactly their nine ingredients, the table shows one pyrolyse_oven and
+#     one multi_processing_array; taking each consumes every ingredient, leaves the
+#     grid empty and puts the machine in the inventory (the MPA read through
+#     vanilla's `/data get entity @s Inventory`); the same placement with one
+#     ingredient swapped for a stick makes nothing (`SELFTEST=craft` inverts the
+#     positive assertions).
+#  P  the Multi Processing Array: its controller alone is unformed (26 missing); the shell of
+#     titanium casing, a pipe centre column, glass windows and three hatches forms it
+#     (`formed true, missing 0, hatches 3`, shape 0, max machines 8); two oven items in its
+#     machine slot run two batches of the oven recipe for 10 charcoal at 25,600 FE; with the
+#     machine slot cleared the same feed makes nothing and spends nothing over 200 ticks; a
+#     broken casing reads `formed false, missing 1` and restoring it re-forms; one frame is
+#     captured for the visual verdict.
 #
 # SELFTEST=1 (or `SELFTEST=freeze`) inverts leg E, `SELFTEST=overflow` inverts leg I,
-# `SELFTEST=component` inverts leg J, `SELFTEST=limit` inverts leg K and `SELFTEST=outputs` inverts
-# leg L, so each assertion is shown to be able to fail. The control leg is the same Nightly WITHOUT
-# either package (`GAME=$CONTROL_GAME`), where the controller id is unknown and the first `setblock`
-# fails.
+# `SELFTEST=component` inverts leg J, `SELFTEST=limit` inverts leg K, `SELFTEST=outputs` inverts
+# leg L, `SELFTEST=reload` inverts leg M, `SELFTEST=fluid` inverts leg N and `SELFTEST=craft`
+# inverts leg O, so each assertion is
+# shown to be able to fail. The
+# control leg is the same Nightly WITHOUT either package (`GAME=$CONTROL_GAME`), where the
+# controller id is unknown and the first `setblock` fails.
 set -Eeuo pipefail
 export LC_ALL=C
 
-CLONE=/home/adlf/Desktop/all_the_mods_10_rust_rewrite
-PORT=$CLONE/ports/industrialization_overdrive
+CLONE=${CLONE:-$PWD}
+PORT=${PORT:-$CLONE}
 RES=${RES:-${HORIZON_RES:-/home/adlf/Desktop/horizon/.local/horizon-client/26.3}}
 # `/tmp` is a 7.5 GB tmpfs; the two-mod builder exports a scratch root on /home.
 E2E_TMP=${E2E_TMP:-/tmp/opencode}
 SOCK=${SOCK:-$E2E_TMP/industrialization_overdrive-e2e.sock}
+SHOT_DIR=${SHOT_DIR:-$E2E_TMP/industrialization_overdrive-shots}
 GAME=${GAME:-}
 CONTROL_GAME=${CONTROL_GAME:-}
 CTL=${CTL:-$PORT/target/horizon-cargo/fast/horizon-ctl}
@@ -87,6 +111,10 @@ D_AT="8 101 18"         # oven D's controller (the full-output leg)
 E_AT="-6 101 0"         # oven E's controller (the named-stack leg)
 F_AT="-6 101 6"         # oven F's controller (the effective-limit leg)
 G_AT="-6 101 12"        # oven G's controller (the two-result leg)
+H_AT="8 101 24"         # oven H's controller (the fluid member leg)
+MPA_AT="20 101 0"       # the Multi Processing Array's controller
+MPA_MEMBERS=26         # the smallest MPA shell: 18 casing + 6 glass + 2 pipe
+MPA_ITEM=industrialization_overdrive:pyrolyse_oven   # the one hostable machine
 
 [ -x "$CTL" ] || { echo "missing horizon-ctl: $CTL (set CTL=)" >&2; exit 1; }
 if [ -z "$GAME" ]; then
@@ -110,13 +138,13 @@ ctl() { "$CTL" --socket "$SOCK" "$@"; }
 say() { ctl chat "/$1" >/dev/null; }
 # The log dump goes first and the FAIL verdict last: check-slice.py reads the verdict in the
 # last 12 lines, and a 60-line dump after FAIL pushed it out of the window.
-fail() { ctl logs --lines 60 >&2 || true; echo "FAIL: $*" >&2; exit 1; }
+fail() { timeout 30 "$CTL" --socket "$SOCK" logs --lines 60 >&2 || true; echo "FAIL: $*" >&2; exit 1; }
 on_error() { ctl logs --lines 40 >&2 || true; echo "FAIL: line $1: '$2' exited $?" >&2; }
 trap 'on_error "$LINENO" "$BASH_COMMAND"' ERR
 
 cleanup() {
     local status=$?
-    ctl quit >/dev/null 2>&1 || true
+    timeout 30 "$CTL" --socket "$SOCK" quit >/dev/null 2>&1 || true
     sleep 1
     if [ "$KEEP" = 1 ]; then
         echo "kept scratch: $SCRATCH" >&2
@@ -128,13 +156,17 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# `--offscreen`, not `--headless`: leg O clicks the crafting table's grid
+# slots, and a slot click needs the screen's rendered layout (actuallyadditions'
+# measured note: under `--headless` it answers "no renderer yet"). Nothing else
+# in the scenario depends on the renderer.
 launch() { # launch [WORLD]
     local world=${1:-$WORLD}
     rm -f "$SOCK"
     cd "$SCRATCH"
     echo "  launch: the launcher-built game carries modern_industrialization + industrialization_overdrive" >&2
     "$CTL" --socket "$SOCK" launch --game "$GAME" --world "$world" --seed 20261105 --creative \
-        --headless --wait --resources "$RES" >/dev/null
+        --offscreen --wait --resources "$RES" >/dev/null
     ctl wait-ready 120
     ctl wait 40
 }
@@ -261,7 +293,6 @@ data_get() { # data_get X Y Z PATH
 inverts() {
     [ "$SELFTEST" = "$1" ] || { [ "$SELFTEST" = 1 ] && [ "$1" = "freeze" ]; }
 }
-
 # recipes_line: the `/industrialization_overdrive recipes` readout, after a fresh reply. The table
 # is re-read from the game on every call, which is also how a data pack's row is picked up.
 recipes_line() {
@@ -768,6 +799,256 @@ JSON
     echo "  the same input runs once the whole result fits in one slot"
 }
 
+# The reload leg: a controller that saved `formed` must rejoin the hatch pump when the world is
+# reloaded. A reload fires no `block_changed`, so `block_entity_on_load` is the only path that
+# re-adds it; without that the oven still reads `formed true` from its saved NBT while its hatches
+# are never pumped again. The differential is the same oven, the same hatch and the same stack
+# before and after the relaunch: the stack reaches the controller only if the pump list survived.
+leg_m() {
+    echo "== M: a reloaded controller rejoins the hatch pump =="
+    local hatch kept
+    ctl command "save-all flush" >/dev/null
+    ctl wait 10
+    ctl quit >/dev/null 2>&1 || true
+    for _ in $(seq 1 120); do
+        ctl state >/dev/null 2>&1 || break
+        sleep 1
+    done
+    echo "  the game left; relaunching the same world"
+    launch
+    expect_oven $A_AT true 0 3
+    # A fresh stack in oven A's input hatch: only the pump can move it, and only if on_load
+    # re-added this controller to the pump list of the reloaded level.
+    ctl command 'data merge block 7 100 0 {Items:[{Slot:0b,id:"minecraft:oak_log",count:4}]}' >/dev/null
+    ctl wait 20
+    hatch=$(slot_item 7 100 0 0)
+    kept=$(data_get $A_AT Items)
+    echo "  input hatch(7,100,0) slot 0 after the reload = $hatch"
+    echo "  controller items after the reload = $kept"
+    if inverts reload; then
+        [ "$hatch" != "empty" ] \
+            || fail "SELFTEST: expected the pump to be lost after a reload; the hatch emptied (expected this failure)"
+        echo "  SELFTEST: the controller did not rejoin the pump after the reload — as the inversion demands"
+    else
+        [ "$hatch" = "empty" ] || fail "the reloaded controller did not pump its hatch; it holds '$hatch'"
+        grep -q 'id: "minecraft:oak_log"' <<<"$kept" || fail "the logs did not reach the controller: '$kept'"
+        grep -q 'count: 4,' <<<"$kept" || fail "the pump moved the wrong count: '$kept'"
+        echo "  the reloaded controller pumped the hatch"
+    fi
+}
+
+# The fluid-member leg: the jar's HatchFlags allow fluid hatches in the oven's casing positions,
+# and the runtime already has the rule (a unit test forms the shell with a fluid hatch). What was
+# never proven is the whole in-game path: setblock of the parent's fluid hatch, the shell match
+# accepting it, the saved hatch layout naming it, and the readout following a break and a restore.
+leg_n() {
+    echo "== N: a fluid hatch is a shell member, named by the layout =="
+    place $H_AT industrialization_overdrive:pyrolyse_oven
+    build_oven $H_AT "7 100 24" "9 102 27" "9 100 24" modern_industrialization:cupronickel_coil
+    # Put a fluid input hatch where the energy hatch was: still three hatches, one of them fluid.
+    place 9 100 24 modern_industrialization:bronze_fluid_input_hatch
+    ctl wait 6
+    local line
+    line=$(info $H_AT)
+    echo "  oven($H_AT) with a fluid hatch: $line"
+    if inverts fluid; then
+        # The counterfactual: a shell that refuses a fluid hatch would read unformed here.
+        [ "$(formed_of "$line")" = "false" ] \
+            || fail "SELFTEST: expected the fluid hatch to unform the oven; it formed (expected this failure)"
+        echo "  SELFTEST: the fluid hatch was not accepted as a member - as the inversion demands"
+    else
+        [ "$(formed_of "$line")" = "true" ] || fail "the fluid hatch is a shell member; the oven reads unformed: $line"
+        [ "$(missing_of "$line")" = "0" ] || fail "the fluid-hatch shell is complete; missing is not 0: $line"
+        [ "$(hatches_of "$line")" = "3" ] || fail "expected 3 hatches (2 item + 1 fluid): $line"
+        if ! grep -q "bronze_fluid_input_hatch" <<<"$line"; then
+            fail "the layout does not name the fluid hatch: $line"
+        fi
+        if grep -q "lv_energy_input_hatch" <<<"$line"; then
+            fail "the layout still names the energy hatch the fluid one replaced: $line"
+        fi
+        echo "  the fluid hatch forms the shell and the layout names it"
+    fi
+    # Break it: one member missing, and the layout no longer names it.
+    ctl command "setblock 9 100 24 minecraft:air" >/dev/null
+    ctl wait 6
+    line=$(info $H_AT)
+    echo "  oven($H_AT) with the fluid hatch broken: $line"
+    if inverts fluid; then
+        [ "$(missing_of "$line")" = "0" ] \
+            || fail "SELFTEST: expected a broken fluid hatch to leave the shell complete; missing is $(missing_of "$line") (expected this failure)"
+        echo "  SELFTEST: a broken fluid hatch still counted - as the inversion demands"
+    else
+        [ "$(formed_of "$line")" = "false" ] || fail "a broken fluid hatch must unform the oven: $line"
+        [ "$(missing_of "$line")" = "1" ] || fail "exactly one member is missing after the break: $line"
+        if grep -q "bronze_fluid_input_hatch" <<<"$line"; then
+            fail "the layout still names the broken fluid hatch: $line"
+        fi
+    fi
+    # Restore it: the shell re-forms.
+    place 9 100 24 modern_industrialization:bronze_fluid_input_hatch
+    ctl wait 6
+    line=$(info $H_AT)
+    echo "  oven($H_AT) after restoring the fluid hatch: $line"
+    if inverts fluid; then
+        [ "$(formed_of "$line")" = "false" ] \
+            || fail "SELFTEST: expected the restored shell to stay unformed; it formed (expected this failure)"
+        echo "  SELFTEST: the restored fluid hatch did not re-form the oven - as the inversion demands"
+    else
+        [ "$(formed_of "$line")" = "true" ] || fail "the restored fluid hatch must re-form the oven: $line"
+        [ "$(missing_of "$line")" = "0" ] || fail "the restored shell must be complete: $line"
+        echo "  the fluid hatch is a shell member across form, break and restore"
+    fi
+}
+
+# The craft leg: the jar's shaped recipe for the oven is carried data, and the crafting table
+# runs it. tools/craft_check.py drives the menu (grid 100..108, result 200) and asserts the
+# result, the consumption and the wrong-ingredient differential; SELFTEST=craft inverts it.
+# machines_of LINE / max_machines_of LINE / shape_of LINE: the MPA readout's fields.
+machines_of() { sed -nE 's/.*machines ([0-9]+) \[.*/\1/p' <<<"$1"; }
+max_machines_of() { sed -nE 's/.*\(max machines ([0-9]+)\).*/\1/p' <<<"$1"; }
+shape_of() { sed -nE 's/.*shape ([0-9]+) \(.*/\1/p' <<<"$1"; }
+
+# build_mpa X Y Z ENERGY IN OUT: the 26-member smallest MPA shell around a controller already
+# placed at X,Y,Z: titanium casing, a pipe centre column, glass windows at mid-height, and the
+# three hatches at the given positions.
+build_mpa() { # X Y Z P_ENERGY P_IN P_OUT
+    local x=$1 y=$2 z=$3 p_energy=$4 p_in=$5 p_out=$6
+    local built=0 hatches=0 dx dy dz px py pz id
+    for dz in 0 1 2; do
+        for dx in -1 0 1; do
+            for dy in -1 0 1; do
+                if [ "$dx" = 0 ] && [ "$dy" = 0 ] && [ "$dz" = 0 ]; then
+                    continue   # the controller's own position
+                fi
+                px=$((x + dx)); py=$((y + dy)); pz=$((z + dz))
+                if [ "$dx" = 0 ] && [ "$dy" = 0 ]; then
+                    id=modern_industrialization:titanium_machine_casing_pipe
+                elif [ "$dy" = 0 ] && [ "$dx" != 0 ]; then
+                    id=minecraft:glass
+                else
+                    id=modern_industrialization:solid_titanium_machine_casing
+                    case "$px $py $pz" in
+                        "$p_energy") id=modern_industrialization:lv_energy_input_hatch; hatches=$((hatches + 1)) ;;
+                        "$p_in") id=modern_industrialization:bronze_item_input_hatch; hatches=$((hatches + 1)) ;;
+                        "$p_out") id=modern_industrialization:bronze_item_output_hatch; hatches=$((hatches + 1)) ;;
+                    esac
+                fi
+                ctl command "setblock $px $py $pz $id" >/dev/null
+                built=$((built + 1))
+            done
+        done
+    done
+    ctl wait 6
+    echo "  mpa shell($x,$y,$z) = $built members ($hatches hatches)"
+    [ "$built" = "$MPA_MEMBERS" ] || fail "the MPA shape built $built members, expected $MPA_MEMBERS"
+    [ "$hatches" = 3 ] || fail "the MPA shape placed $hatches hatches, expected 3"
+}
+
+# expect_mpa X Y Z FORMED MISSING [HATCHES]
+expect_mpa() {
+    local line formed missing hatches
+    line=$(info "$1" "$2" "$3")
+    echo "  mpa($1,$2,$3): $line"
+    formed=$(formed_of "$line")
+    missing=$(missing_of "$line")
+    [ "$formed" = "$4" ] || fail "expected formed $4 at $1,$2,$3, got '$formed'"
+    [ "$missing" = "$5" ] || fail "expected missing $5 at $1,$2,$3, got '$missing'"
+    if [ $# -ge 6 ]; then
+        hatches=$(hatches_of "$line")
+        [ "$hatches" = "$6" ] || fail "expected hatches $6 at $1,$2,$3, got '$hatches'"
+    fi
+}
+
+# leg_p: the Multi Processing Array: the shell of titanium casing, pipe and glass forms; its
+# machine slot takes hostable multiblocks; two hosted ovens run two batches at twice the cost;
+# with no machine nothing runs; a broken member unforms it.
+leg_p() {
+    echo "== P: the MPA shell forms, hosts two machines and runs two batches at twice the cost =="
+    place $MPA_AT industrialization_overdrive:multi_processing_array
+    local line formed missing machines maxm shape
+    line=$(info $MPA_AT)
+    echo "  mpa alone: $line"
+    [ "$(formed_of "$line")" = false ] || fail "the MPA controller alone formed: $line"
+    [ "$(missing_of "$line")" = "$MPA_MEMBERS" ] \
+        || fail "expected $MPA_MEMBERS missing members, got $(missing_of "$line")"
+
+    build_mpa $MPA_AT "19 102 0" "20 102 1" "20 100 1"
+    expect_mpa $MPA_AT true 0 3
+    line=$(info $MPA_AT)
+    shape=$(shape_of "$line"); maxm=$(max_machines_of "$line")
+    echo "  shape=$shape max machines=$maxm"
+    [ "$shape" = 0 ] || fail "expected the smallest shell (shape 0), got $shape"
+    [ "$maxm" = 8 ] || fail "expected the smallest shell's 8 machines, got $maxm"
+    [ "$(slot_count 20 101 0)" = 3 ] || fail "the MPA controller exposes no three slots"
+
+    # A hosted machine: the machine slot takes a stack of this package's oven items.
+    ctl command "data merge block 20 101 0 {Items:[{Slot:2b,id:\"$MPA_ITEM\",count:2}]}" >/dev/null
+    ctl wait 10
+    line=$(info $MPA_AT)
+    machines=$(machines_of "$line")
+    echo "  machines after the merge: $machines"
+    [ "$machines" = 2 ] || fail "expected machines 2, got '$machines' in '$line'"
+
+    # Two batches: 8 logs at 2 machines = 2 crafts, 2 x 12,800 FE.
+    feed_item "$MPA_AT" "20 102 1" minecraft:oak_log 8 "19 102 0" 25600
+    ctl wait 220
+    has 20 100 1 minecraft:charcoal 10
+    line=$(info $MPA_AT)
+    echo "  MPA after the run: $line"
+    [ "$(energy_of "$line")" = 0 ] || fail "the MPA kept $(energy_of "$line") FE of its 25,600"
+
+    # The counterfactual: no hosted machine, so the same feed makes nothing and spends nothing.
+    ctl command "data merge block 20 101 0 {Items:[]}" >/dev/null
+    ctl wait 10
+    feed_item "$MPA_AT" "20 102 1" minecraft:oak_log 4 "19 102 0" 12800
+    ctl wait 200
+    has 20 100 1 minecraft:charcoal 10
+    line=$(info $MPA_AT)
+    echo "  MPA without a machine after 200 ticks: $line"
+    [ "$(energy_of "$line")" = 12800 ] \
+        || fail "the MPA without a machine spent its energy: $(energy_of "$line") FE left"
+    [ "$(machines_of "$line")" = 0 ] || fail "the cleared machine slot still counts: $line"
+
+    # One member broken unforms it, and restoring it re-forms.
+    place 21 102 1 minecraft:air
+    expect_mpa $MPA_AT false 1
+    place 21 102 1 modern_industrialization:solid_titanium_machine_casing
+    expect_mpa $MPA_AT true 0 3
+
+    # The frame the visual verdict reads: the controller's front from the north.
+    ctl tp 20.5 101 -4.5 >/dev/null
+    ctl wait 10
+    ctl look-at-block 20 101 0 >/dev/null
+    ctl wait 10
+    ctl screenshot "$SHOT_DIR/io-mpa.png"
+    echo "  shot: $SHOT_DIR/io-mpa.png"
+}
+
+leg_o() {
+    echo "== O: the jar's shaped craft recipes make the oven and the MPA and consume their ingredients =="
+    ctl command "setblock 20 100 20 minecraft:crafting_table" >/dev/null
+    ctl tp 20.5 100 22.5 >/dev/null
+    ctl wait 10
+    local made=""
+    if inverts craft; then
+        # Both positive assertions are inverted in one run: a recipe the table
+        # did make is the SELFTEST failure this leg must produce.
+        SHOT_DIR="$SHOT_DIR" python3 "$PORT/tools/craft_check.py" "$SOCK" "$CTL" 20 100 20 craft oven \
+            && made="the oven"
+        SHOT_DIR="$SHOT_DIR" python3 "$PORT/tools/craft_check.py" "$SOCK" "$CTL" 20 100 20 craft mpa \
+            && made="${made:+$made and }the MPA"
+        if [ -n "$made" ]; then
+            fail "SELFTEST: the crafting table made $made (selftest: must fail)"
+        fi
+        fail "SELFTEST=craft: the table made neither the oven nor the MPA, so the inversion proved nothing"
+    else
+        SHOT_DIR="$SHOT_DIR" python3 "$PORT/tools/craft_check.py" "$SOCK" "$CTL" 20 100 20 0 oven \
+            || fail "the oven crafting-table check failed"
+        SHOT_DIR="$SHOT_DIR" python3 "$PORT/tools/craft_check.py" "$SOCK" "$CTL" 20 100 20 0 mpa \
+            || fail "the MPA crafting-table check failed"
+    fi
+}
+
 legs() {
     arena
     leg_a
@@ -782,8 +1063,12 @@ legs() {
     leg_j
     leg_k
     leg_l
+    leg_m
+    leg_n
+    leg_p
+    leg_o
 }
 
 launch
 legs
-echo "PASS: the pyrolyse oven forms from the parent's blocks, runs the jar recipe through an energy hatch, freezes on a broken shell, limits a batch to the output room, moves a named stack with its component, sizes a hatch move by the stack's own limit, aborts a write the boundary refuses, and refuses a two-result recipe until its whole result fits"
+echo "PASS: the pyrolyse oven forms from the parent's blocks, runs the jar recipe through an energy hatch, freezes on a broken shell, limits a batch to the output room, moves a named stack with its component, sizes a hatch move by the stack's own limit, aborts a write the boundary refuses, refuses a two-result recipe until its whole result fits, keeps pumping its hatch after a world reload, treats a fluid hatch as a shell member, is crafted by the jar's own shaped recipe, the multi processing array forms from titanium casing, pipe and glass, hosts two machines and runs two batches at twice the cost while an empty machine slot runs nothing, and is crafted by its own jar shaped recipe with its inventory read through vanilla's data command"

@@ -261,6 +261,23 @@ impl Hatch {
         Self::every().find(|kind| kind.code() == code)
     }
 
+    /// The bit this kind is in a [`Member`]'s hatch mask: one per kind, the five energy tiers
+    /// sharing the energy bit (upstream's `HatchTypes.ENERGY_INPUT` is one flag whatever the
+    /// cable tier).
+    #[must_use]
+    pub fn bit(self) -> u8 {
+        match self {
+            Self::ItemInput => 1,
+            Self::ItemOutput => 2,
+            Self::FluidInput => 4,
+            Self::FluidOutput => 8,
+            Self::EnergyInput(_) => 16,
+        }
+    }
+
+    /// Every kind at once, the oven's mask: its `HatchFlags` names all five.
+    pub const ALL_MASK: u8 = 1 | 2 | 4 | 8 | 16;
+
     /// Whether the hatch feeds the oven rather than draining it.
     #[must_use]
     pub fn is_input(self) -> bool {
@@ -311,8 +328,17 @@ pub struct Member {
     pub offset: [i32; 3],
     /// The block the position must hold when it holds no hatch.
     pub block: &'static str,
-    /// Whether the position may hold a hatch instead of `block` — upstream's `HatchFlags`.
-    pub hatchable: bool,
+    /// Which hatch kinds the position may hold instead of `block`, as [`Hatch::bit`]s:
+    /// upstream's `HatchFlags` per position. `0` is a position no hatch may replace.
+    pub hatches: u8,
+}
+
+impl Member {
+    /// Whether the position may hold `kind` instead of its block.
+    #[must_use]
+    pub fn allows(&self, kind: Hatch) -> bool {
+        self.hatches & kind.bit() != 0
+    }
 }
 
 /// The oven's shell for one coil tier, exactly as `PyrolyseOvenBlockEntity.initTiers` builds it:
@@ -349,13 +375,13 @@ pub fn shell(coil: CoilTier) -> Vec<Member> {
                     members.push(Member {
                         offset: [x, y, z],
                         block: BRONZE_PLATED_BRICKS,
-                        hatchable: true,
+                        hatches: Hatch::ALL_MASK,
                     });
                 } else if !center {
                     members.push(Member {
                         offset: [x, y, z],
                         block: coil.coil(),
-                        hatchable: false,
+                        hatches: 0,
                     });
                 }
             }
@@ -422,7 +448,7 @@ pub fn match_shell(reader: &dyn Shell, origin: [i32; 3], members: &[Member]) -> 
         match block.as_deref() {
             Some(id) if id == member.block => {}
             Some(id) => match Hatch::from_block(id) {
-                Some(kind) if member.hatchable => hatches.push((member.offset, kind)),
+                Some(kind) if member.allows(kind) => hatches.push((member.offset, kind)),
                 _ => missing = missing.saturating_add(1),
             },
             None => missing = missing.saturating_add(1),
@@ -441,7 +467,7 @@ pub fn match_shell(reader: &dyn Shell, origin: [i32; 3], members: &[Member]) -> 
 pub fn hatch_offsets() -> Vec<[i32; 3]> {
     shell(CoilTier::Cupronickel)
         .into_iter()
-        .filter(|member| member.hatchable)
+        .filter(|member| member.hatches != 0)
         .map(|member| member.offset)
         .collect()
 }
@@ -615,16 +641,29 @@ impl OvenRecipe {
         i64::from(self.eu) * i64::from(coil.cost_permille())
     }
 
+    /// One craft's cost a tick in thousandths of an FE at an explicit cost multiplier, which is
+    /// what the MPA's own multiplier (`MPA_COST_PERMILLE`) needs.
+    #[must_use]
+    pub fn per_tick_milli_fe_at(&self, cost_permille: u32) -> i64 {
+        i64::from(self.eu) * i64::from(cost_permille) * i64::from(FE_PER_EU)
+    }
+
+    /// One craft's whole cost in thousandths of an FE at an explicit cost multiplier.
+    #[must_use]
+    pub fn run_milli_fe_at(&self, cost_permille: u32) -> i64 {
+        self.per_tick_milli_fe_at(cost_permille) * i64::from(self.duration)
+    }
+
     /// One craft's cost a tick in thousandths of an FE, which is what the buffer stores.
     #[must_use]
     pub fn per_tick_milli_fe(&self, coil: CoilTier) -> i64 {
-        self.per_tick_milli_eu(coil) * i64::from(FE_PER_EU)
+        self.per_tick_milli_fe_at(coil.cost_permille())
     }
 
     /// One craft's whole cost in thousandths of an FE.
     #[must_use]
     pub fn run_milli_fe(&self, coil: CoilTier) -> i64 {
-        self.per_tick_milli_fe(coil) * i64::from(self.duration)
+        self.run_milli_fe_at(coil.cost_permille())
     }
 }
 
@@ -1325,6 +1364,427 @@ impl WriteOutcome {
 pub fn move_energy_count(from: i32, to: i32, to_capacity: i32, max: i32) -> i32 {
     let room = to_capacity.saturating_sub(to).max(0);
     from.max(0).min(max.max(0)).min(room)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The Multi Processing Array: the mod's second machine, which hosts other multiblocks.
+// ---------------------------------------------------------------------------------------------
+
+/// This mod's second block: the Multi Processing Array's controller.
+pub const MPA_ID: &str = "industrialization_overdrive:multi_processing_array";
+
+/// The MPA shell's casing: `MachineCasings.SOLID_TITANIUM` (`solid_titanium_machine_casing`).
+pub const MPA_CASING: &str = "modern_industrialization:solid_titanium_machine_casing";
+
+/// The MPA shell's pipe: the centre column (`titanium_machine_casing_pipe`).
+pub const MPA_PIPE: &str = "modern_industrialization:titanium_machine_casing_pipe";
+
+/// The MPA shell's window: upstream matches the `#c:glass_blocks` tag with `Blocks.GLASS` as the
+/// fallback member. This port matches vanilla glass exactly: a `block_changed` hook only has a
+/// read-only `LevelHost`, whose block reads are by state, and the pin offers no block-id to
+/// `BlockKey` route there for a tag test (`notes.md` records the difference).
+pub const MPA_GLASS: &str = "minecraft:glass";
+
+/// The four nested shell sizes' depths (z extent): upstream's `size = 3; size += 2` loop.
+pub const MPA_DEPTHS: [usize; 4] = [3, 5, 7, 9];
+
+/// How many hosted machines each shell size takes: upstream `BASE_MACHINES * 2^index`, 8 to 64.
+pub const MPA_MAX_MACHINES: [u32; 4] = [8, 16, 32, 64];
+
+/// The one machine item this port can host today: its own pyrolyse oven, the campaign's only
+/// electric crafting multiblock. Upstream accepts any `AbstractElectricCraftingMultiblock` block
+/// item that is not in the `multi_processing_array_blacklist` tag.
+pub const MPA_MACHINE_ITEM: &str = "industrialization_overdrive:pyrolyse_oven";
+
+/// The MPA's EU cost multiplier in thousandths: `IOConfig.BatchingMachines.multiProcessingArrayEU`
+/// defaults to `1.0`, so the hosted recipe costs exactly its own EU.
+pub const MPA_COST_PERMILLE: u32 = 1_000;
+
+/// The MPA controller's item slots: input, output, and the machine slot the hosted multiblocks
+/// go in.
+pub const MPA_INPUT_SLOT: usize = 0;
+/// The MPA's output slot.
+pub const MPA_OUTPUT_SLOT: usize = 1;
+/// The MPA's machine slot: the stack of hosted multiblock items.
+pub const MPA_MACHINE_SLOT: usize = 2;
+/// The MPA controller's slot count.
+pub const MPA_SLOTS: usize = 3;
+
+/// The shell template of one MPA size, exactly as `MultiProcessingArrayBlockEntity`'s static
+/// block builds it:
+///
+/// ```java
+/// for (int z = 0; z < size; z++) {
+///     boolean isFront = z == 0;
+///     for (int x = -1; x <= 1; x++)
+///         for (int y = -1; y <= 1; y++) {
+///             boolean isTop = y == 1, isBottom = y == -1;
+///             boolean isCenter = x == 0 && y == 0;
+///             boolean isGlass = x != 0 && y == 0;
+///             builder.add(x, y, z, isCenter ? pipe : isGlass ? glass : casing,
+///                 isGlass ? null : isFront ? front : isTop ? top : isBottom ? bottom : null);
+///         }
+/// }
+/// ```
+///
+/// with `front` = ENERGY_INPUT, `top` = ITEM_INPUT + FLUID_INPUT and `bottom` = ITEM_OUTPUT +
+/// FLUID_OUTPUT. `build()` removes the controller at `(0,0,0)`: the smallest shell is 26
+/// members (18 casing, 6 glass, 2 pipe), the largest 80.
+#[must_use]
+pub fn mpa_shell(size: usize) -> Vec<Member> {
+    let depth = MPA_DEPTHS.get(size).copied().unwrap_or(MPA_DEPTHS[0]);
+    let mut members = Vec::with_capacity(depth * 9);
+    for z in 0..depth {
+        let z = i32::try_from(z).unwrap_or(0);
+        let front = z == 0;
+        for x in -1..=1 {
+            for y in -1..=1 {
+                let center = x == 0 && y == 0;
+                if front && center {
+                    continue; // the controller's own position
+                }
+                let glass = x != 0 && y == 0;
+                let block = if center {
+                    MPA_PIPE
+                } else if glass {
+                    MPA_GLASS
+                } else {
+                    MPA_CASING
+                };
+                let hatches = if glass {
+                    0
+                } else if front {
+                    Hatch::EnergyInput(EnergyTier::Lv).bit()
+                } else if y == 1 {
+                    Hatch::ItemInput.bit() | Hatch::FluidInput.bit()
+                } else if y == -1 {
+                    Hatch::ItemOutput.bit() | Hatch::FluidOutput.bit()
+                } else {
+                    0
+                };
+                members.push(Member {
+                    offset: [x, y, z],
+                    block,
+                    hatches,
+                });
+            }
+        }
+    }
+    members
+}
+
+/// The MPA's hatchable positions for one size, in the order the controller saves their kinds.
+#[must_use]
+pub fn mpa_hatch_offsets(size: usize) -> Vec<[i32; 3]> {
+    mpa_shell(size)
+        .into_iter()
+        .filter(|member| member.hatches != 0)
+        .map(|member| member.offset)
+        .collect()
+}
+
+/// Whether a block id is one an MPA shell match cares about: its controller, its casing, pipe or
+/// window, or any hatch it accepts.
+#[must_use]
+pub fn mpa_shell_relevant(block: &str) -> bool {
+    block == MPA_ID
+        || block == MPA_CASING
+        || block == MPA_PIPE
+        || block == MPA_GLASS
+        || Hatch::from_block(block).is_some()
+}
+
+/// What an MPA shell match found.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MpaShapeMatch {
+    /// Whether every member held its block or an allowed hatch.
+    pub formed: bool,
+    /// How many members were wrong or missing.
+    pub missing: u8,
+    /// Every hatchable position that held a hatch, and the kind it held.
+    pub hatches: Vec<([i32; 3], Hatch)>,
+    /// The size index whose template matched, `None` when none did.
+    pub size: Option<usize>,
+}
+
+/// Matches the MPA shells around `origin`, answering the **largest** template that is whole, or
+/// the closest one when none is.
+///
+/// The templates nest (the same blocks at the same positions, a longer z range), so a big shell
+/// matches every smaller template too. Upstream picks one through its shape-selection GUI;
+/// this port has no GUI, so it takes the largest the shell supports, which is the one whose
+/// machine cap the builder paid for.
+#[must_use]
+pub fn match_mpa_shape(reader: &dyn Shell, origin: [i32; 3]) -> MpaShapeMatch {
+    let mut best: Option<MpaShapeMatch> = None;
+    for size in (0..MPA_DEPTHS.len()).rev() {
+        let matched = match_shell(reader, origin, &mpa_shell(size));
+        if matched.formed {
+            return MpaShapeMatch {
+                formed: true,
+                missing: 0,
+                hatches: matched.hatches,
+                size: Some(size),
+            };
+        }
+        if best
+            .as_ref()
+            .is_none_or(|seen| matched.missing < seen.missing)
+        {
+            best = Some(MpaShapeMatch {
+                formed: false,
+                missing: matched.missing,
+                hatches: matched.hatches,
+                size: None,
+            });
+        }
+    }
+    best.unwrap_or_default()
+}
+
+/// The most machines one shell size runs: the template's cap.
+#[must_use]
+pub fn mpa_max_machines(size: usize) -> u32 {
+    MPA_MAX_MACHINES.get(size).copied().unwrap_or(0)
+}
+
+/// The recipe kinds a machine item serves, or `None` when the item is not a machine this port
+/// can host. Upstream asks the machine block entity for its `MachineRecipeType`; a Horizon port
+/// can only read the kinds another package registered with the SDK, so a hosted machine is one
+/// whose recipes this port can read by type.
+#[must_use]
+pub fn machine_recipe_kinds(item: &str) -> Option<&'static [&'static str]> {
+    match item {
+        MPA_MACHINE_ITEM => Some(&[RECIPE_KIND, PROXIED_KIND]),
+        _ => None,
+    }
+}
+
+/// What the MPA saves.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MpaSaved {
+    /// Stored FE (the saved `energy` key).
+    pub energy: i32,
+    /// The run's spent cost, in thousandths of an FE.
+    pub used_milli_fe: i64,
+    /// The run's whole cost, in thousandths of an FE.
+    pub run_milli_fe: i64,
+    /// The run's cost a tick, in thousandths of an FE.
+    pub per_tick_milli_fe: i64,
+    /// How many crafts the run makes at once.
+    pub batches: u32,
+    /// The active recipe's id.
+    pub active: Option<String>,
+    /// Whether the shell matched at the last check.
+    pub formed: bool,
+    /// The members that were wrong or missing at the last check.
+    pub missing: u8,
+    /// How many hatches the last match found.
+    pub hatches: u32,
+    /// The matched shell size index.
+    pub shape: usize,
+}
+
+/// The MPA's state: its buffer, its run, its shell and its hosted machines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mpa {
+    /// Stored FE.
+    pub energy: i32,
+    /// The run's spent cost, in thousandths of an FE.
+    pub used_milli_fe: i64,
+    /// The run's whole cost, in thousandths of an FE.
+    pub run_milli_fe: i64,
+    /// The run's cost a tick, in thousandths of an FE.
+    pub per_tick_milli_fe: i64,
+    /// How many crafts the run makes at once.
+    pub batches: u32,
+    /// The active recipe's id.
+    pub active: Option<String>,
+    /// Whether the shell matched.
+    pub formed: bool,
+    /// How many members were wrong or missing.
+    pub missing: u8,
+    /// How many hatches the shell holds.
+    pub hatches: u32,
+    /// The matched shell size index.
+    pub shape: usize,
+    /// How many machine items the machine slot holds.
+    pub machines: u32,
+    /// The machine item id, when the slot holds a hostable machine.
+    pub machine: Option<String>,
+}
+
+impl Default for Mpa {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Mpa {
+    /// A fresh controller: empty, unformed, smallest shape, no machines.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            energy: 0,
+            used_milli_fe: 0,
+            run_milli_fe: 0,
+            per_tick_milli_fe: 0,
+            batches: 0,
+            active: None,
+            formed: false,
+            missing: 0,
+            hatches: 0,
+            shape: 0,
+            machines: 0,
+            machine: None,
+        }
+    }
+
+    /// The MPA a saved compound describes.
+    #[must_use]
+    pub fn from_saved(saved: &MpaSaved) -> Self {
+        let active = saved
+            .active
+            .clone()
+            .filter(|_| saved.run_milli_fe > 0 && saved.per_tick_milli_fe > 0);
+        let running = active.is_some();
+        Self {
+            energy: saved.energy.clamp(0, OVEN_CAPACITY_FE),
+            used_milli_fe: if running {
+                saved.used_milli_fe.max(0)
+            } else {
+                0
+            },
+            run_milli_fe: if running {
+                saved.run_milli_fe.max(0)
+            } else {
+                0
+            },
+            per_tick_milli_fe: if running {
+                saved.per_tick_milli_fe.max(0)
+            } else {
+                0
+            },
+            batches: if running { saved.batches.max(1) } else { 0 },
+            active,
+            formed: saved.formed,
+            missing: saved.missing,
+            hatches: saved.hatches,
+            shape: saved.shape.min(MPA_DEPTHS.len() - 1),
+            machines: 0,
+            machine: None,
+        }
+    }
+
+    /// What to save.
+    #[must_use]
+    pub fn saved(&self) -> MpaSaved {
+        MpaSaved {
+            energy: self.energy,
+            used_milli_fe: self.used_milli_fe,
+            run_milli_fe: self.run_milli_fe,
+            per_tick_milli_fe: self.per_tick_milli_fe,
+            batches: self.batches,
+            active: self.active.clone(),
+            formed: self.formed,
+            missing: self.missing,
+            hatches: self.hatches,
+            shape: self.shape,
+        }
+    }
+
+    /// The batch ceiling now: the hosted machine count, capped by the shell size, and `0` when
+    /// the machine slot holds no hostable machine.
+    #[must_use]
+    pub fn max_batches(&self) -> u32 {
+        if self.machine.is_none() {
+            return 0;
+        }
+        self.machines.min(mpa_max_machines(self.shape))
+    }
+
+    /// One server tick: the same start → spend → finish shape the oven runs, at the hosted
+    /// machines' batch size and at the MPA's own EU cost multiplier.
+    pub fn tick(&mut self, slots: &mut dyn Slots, recipes: &[OvenRecipe]) -> Tick {
+        if !self.formed {
+            return Tick::default();
+        }
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|id| !recipes.iter().any(|held| &held.id == id))
+        {
+            self.active = None;
+            self.used_milli_fe = 0;
+            self.run_milli_fe = 0;
+            self.per_tick_milli_fe = 0;
+            self.batches = 0;
+            return Tick::default();
+        }
+        let max = self.max_batches();
+        let mut started = None;
+        if self.active.is_none()
+            && self.energy > 0
+            && max > 0
+            && let Some(found) = recipes.iter().find_map(|recipe| {
+                let batches = recipe.batches_that_fit(slots, max);
+                (batches > 0).then_some((recipe, batches))
+            })
+        {
+            let (recipe, batches) = found;
+            recipe.take_inputs(slots, batches);
+            self.active = Some(recipe.id.clone());
+            self.batches = batches;
+            self.used_milli_fe = 0;
+            self.run_milli_fe = recipe.run_milli_fe_at(MPA_COST_PERMILLE) * i64::from(batches);
+            self.per_tick_milli_fe =
+                recipe.per_tick_milli_fe_at(MPA_COST_PERMILLE) * i64::from(batches);
+            started = Some(batches);
+        }
+        let Some(active) = self.active.clone() else {
+            return Tick::default();
+        };
+        let remaining = (self.run_milli_fe - self.used_milli_fe).max(0);
+        let need_now = remaining.min(self.per_tick_milli_fe.max(1));
+        let need_fe = (need_now + 999) / 1_000;
+        let taken = i32::try_from(need_fe)
+            .unwrap_or(i32::MAX)
+            .min(self.energy)
+            .max(0);
+        if taken > 0 {
+            self.energy -= taken;
+            self.used_milli_fe =
+                (self.used_milli_fe + i64::from(taken) * 1_000).min(self.run_milli_fe);
+        }
+        let mut crafted = None;
+        let mut completed_at = 0;
+        if self.run_milli_fe > 0 && self.used_milli_fe >= self.run_milli_fe {
+            let batches = self.batches.max(1);
+            if let Some(recipe) = recipes.iter().find(|held| held.id == active)
+                && recipe.outputs_fit(slots, batches)
+            {
+                for (item, amount) in recipe.output_totals(batches) {
+                    let left = slots.put(item, amount);
+                    debug_assert_eq!(left, 0, "the output room check precedes the put");
+                }
+                crafted = Some(active);
+                completed_at = batches;
+                self.active = None;
+                self.used_milli_fe = 0;
+                self.run_milli_fe = 0;
+                self.per_tick_milli_fe = 0;
+                self.batches = 0;
+            }
+        }
+        Tick {
+            active: taken > 0 || started.is_some(),
+            crafted,
+            energy_used_fe: taken,
+            batches: started
+                .or((completed_at > 0).then_some(completed_at))
+                .unwrap_or(0),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2395,5 +2855,404 @@ mod tests {
         assert!(!stores_all(&[Some(("b", 1))], &[("a", 1)], |_| STACK_SIZE));
         // The stack's own limit is what a slot holds, not the constant.
         assert!(!stores_all(&[None], &[("a", 17)], |_| 16));
+    }
+
+    #[test]
+    fn the_carried_craft_recipe_is_the_jars_and_every_glyph_has_a_key() {
+        // The jar's `machines/pyrolyse_oven/craft.json`, carried as data: a shaped 3x3
+        // recipe whose every pattern glyph is a key, whose five keys are the parent
+        // items the in-game leg gives, and whose only result is this package's oven.
+        // Each key is a plain item string: the pin's ingredient reader treats an
+        // object as a *typed* compound ingredient, so the jar's `{"item": ...}`
+        // form never loads there - the in-game leg proves the adapted shape.
+        let text = include_str!(
+            "../data/industrialization_overdrive/recipe/machines/pyrolyse_oven/craft.json"
+        );
+        let Some(Json::Object(fields)) = parse_json(text) else {
+            panic!("the carried craft recipe is not one JSON object");
+        };
+        let field = |name: &str| {
+            fields
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.clone())
+        };
+        assert_eq!(
+            field("type"),
+            Some(Json::Word("minecraft:crafting_shaped".to_owned())),
+            "the jar's own recipe type"
+        );
+        let Some(Json::Object(key)) = field("key") else {
+            panic!("the carried recipe has no key table");
+        };
+        let Some(Json::Array(pattern)) = field("pattern") else {
+            panic!("the carried recipe has no pattern");
+        };
+        let rows: Vec<String> = pattern
+            .iter()
+            .map(|row| match row {
+                Json::Word(row) => row.clone(),
+                other => panic!("a pattern row is not a word: {other:?}"),
+            })
+            .collect();
+        assert_eq!(rows, ["MCM", "OHO", "BCB"], "the jar's exact pattern");
+        for glyph in rows.iter().flat_map(|row| row.chars()) {
+            assert!(
+                key.iter()
+                    .any(|(name, _)| name.chars().eq(std::iter::once(glyph))),
+                "pattern glyph '{glyph}' has no key: that recipe could never match"
+            );
+        }
+        let expected = [
+            ("B", "modern_industrialization:bronze_plated_bricks"),
+            ("C", "modern_industrialization:electronic_circuit"),
+            ("H", "modern_industrialization:advanced_machine_hull"),
+            ("M", "modern_industrialization:cupronickel_wire_magnetic"),
+            ("O", "modern_industrialization:coke_oven"),
+        ];
+        assert_eq!(key.len(), expected.len(), "the jar's five keys");
+        for (glyph, item) in expected {
+            let entry = key
+                .iter()
+                .find(|(name, _)| name == glyph)
+                .map(|(_, value)| value.clone());
+            assert_eq!(entry, Some(Json::Word(item.to_owned())), "key {glyph}");
+        }
+        let Some(Json::Object(result)) = field("result") else {
+            panic!("the carried recipe has no result");
+        };
+        let result_field = |name: &str| {
+            result
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.clone())
+        };
+        assert_eq!(
+            result_field("id"),
+            Some(Json::Word(
+                "industrialization_overdrive:pyrolyse_oven".to_owned()
+            )),
+            "the recipe makes this package's oven"
+        );
+        assert_eq!(result_field("count"), Some(Json::Number(1.0)), "one oven");
+    }
+
+    // -----------------------------------------------------------------------
+    // The Multi Processing Array
+    // -----------------------------------------------------------------------
+
+    /// Every member of `size`'s shell, then `hatches` written over it.
+    fn mpa_full(size: usize, hatches: &[([i32; 3], &str)]) -> TestShell {
+        let mut map = HashMap::new();
+        for member in mpa_shell(size) {
+            map.insert(member.offset, member.block.to_owned());
+        }
+        for (offset, id) in hatches {
+            map.insert(*offset, (*id).to_owned());
+        }
+        TestShell(map)
+    }
+
+    #[test]
+    fn the_mpa_shell_grows_from_26_to_80_members() {
+        for (size, depth) in MPA_DEPTHS.into_iter().enumerate() {
+            let members = mpa_shell(size);
+            assert_eq!(members.len(), depth * 9 - 1, "size {size}");
+            assert_eq!(
+                members.iter().filter(|m| m.block == MPA_CASING).count(),
+                depth * 6,
+                "size {size}: every position that is not the centre column or the windows"
+            );
+            assert_eq!(
+                members.iter().filter(|m| m.block == MPA_GLASS).count(),
+                depth * 2,
+                "size {size}: the two window columns, every layer"
+            );
+            assert_eq!(
+                members.iter().filter(|m| m.block == MPA_PIPE).count(),
+                depth - 1,
+                "size {size}: the centre column less the controller"
+            );
+            assert!(
+                !members.iter().any(|m| m.offset == [0, 0, 0]),
+                "the controller is not a member"
+            );
+        }
+        assert_eq!(mpa_shell(0).len(), 26);
+        assert_eq!(mpa_shell(3).len(), 80);
+    }
+
+    #[test]
+    fn the_mpa_front_takes_energy_only_the_top_inputs_and_the_bottom_outputs() {
+        let energy = Hatch::EnergyInput(EnergyTier::Lv);
+        for member in mpa_shell(0) {
+            let [x, y, z] = member.offset;
+            match member.block {
+                MPA_GLASS => assert_eq!(member.hatches, 0, "a window holds no hatch"),
+                MPA_PIPE => {
+                    if z == 0 {
+                        assert!(member.allows(energy), "the front pipe is the energy in");
+                        assert!(!member.allows(Hatch::ItemInput));
+                    } else {
+                        assert_eq!(
+                            member.hatches, 0,
+                            "the pipe behind the front is not a hatch"
+                        );
+                    }
+                }
+                _ if z == 0 => {
+                    assert!(member.allows(energy), "{x},{y},0 is the front: energy only");
+                    assert!(!member.allows(Hatch::ItemInput));
+                    assert!(!member.allows(Hatch::ItemOutput));
+                }
+                _ if y == 1 => {
+                    assert!(member.allows(Hatch::ItemInput));
+                    assert!(member.allows(Hatch::FluidInput));
+                    assert!(!member.allows(energy), "the top row is not an energy hatch");
+                    assert!(!member.allows(Hatch::ItemOutput));
+                }
+                _ if y == -1 => {
+                    assert!(member.allows(Hatch::ItemOutput));
+                    assert!(member.allows(Hatch::FluidOutput));
+                    assert!(
+                        !member.allows(energy),
+                        "the bottom row is not an energy hatch"
+                    );
+                    assert!(!member.allows(Hatch::ItemInput));
+                }
+                _ => assert_eq!(member.hatches, 0),
+            }
+        }
+    }
+
+    #[test]
+    fn a_full_mpa_shell_forms_and_records_its_hatches() {
+        let hatches = [
+            ([0, 1, 0], "modern_industrialization:lv_energy_input_hatch"),
+            (
+                [0, 1, 1],
+                "modern_industrialization:bronze_item_input_hatch",
+            ),
+            (
+                [0, -1, 1],
+                "modern_industrialization:bronze_item_output_hatch",
+            ),
+        ];
+        let matched = match_mpa_shape(&mpa_full(0, &hatches), [0, 0, 0]);
+        assert!(matched.formed, "the 26-member shell forms: {matched:?}");
+        assert_eq!(matched.size, Some(0));
+        assert_eq!(matched.missing, 0);
+        assert_eq!(matched.hatches.len(), 3);
+        assert_eq!(mpa_hatch_offsets(0).len(), 18, "every casing position");
+
+        let mut broken = mpa_full(0, &hatches);
+        broken.with([1, 1, 1], "minecraft:air");
+        let matched = match_mpa_shape(&broken, [0, 0, 0]);
+        assert!(!matched.formed);
+        assert_eq!(matched.missing, 1);
+        assert_eq!(matched.size, None);
+    }
+
+    #[test]
+    fn the_largest_whole_mpa_shell_wins() {
+        // The templates nest, so the smallest shell is also whole inside a bigger one; the
+        // match takes the largest whole template so a big shell is not capped at 8 machines.
+        let matched = match_mpa_shape(&mpa_full(2, &[]), [0, 0, 0]);
+        assert!(matched.formed);
+        assert_eq!(matched.size, Some(2));
+        assert_eq!(mpa_max_machines(2), 32);
+        let small = match_mpa_shape(&mpa_full(0, &[]), [0, 0, 0]);
+        assert_eq!(small.size, Some(0));
+        assert_eq!(mpa_max_machines(0), 8);
+    }
+
+    #[test]
+    fn only_a_machine_with_a_readable_recipe_kind_is_hosted() {
+        assert_eq!(
+            machine_recipe_kinds(MPA_MACHINE_ITEM),
+            Some([RECIPE_KIND, PROXIED_KIND].as_slice()),
+            "the oven serves its own kind and the proxied coke-oven one"
+        );
+        assert_eq!(
+            machine_recipe_kinds("modern_industrialization:electric_macerator"),
+            None,
+            "the parent registers no macerator recipe kind, so this port cannot read its table"
+        );
+    }
+
+    /// A formed MPA of the smallest shell carrying `machines` hostable machine items.
+    fn mpa_with(machines: u32) -> Mpa {
+        Mpa {
+            formed: true,
+            shape: 0,
+            machines,
+            machine: Some(MPA_MACHINE_ITEM.to_owned()),
+            energy: 25_600,
+            ..Mpa::new()
+        }
+    }
+
+    #[test]
+    fn two_hosted_machines_run_two_batches_at_twice_the_cost() {
+        let mut mpa = mpa_with(2);
+        let table = builtin_recipes();
+        let mut bag = Bag::with_input("minecraft:oak_log", 8);
+        let mut crafted = None;
+        for _ in 0..400 {
+            let ticked = mpa.tick(&mut bag, &table);
+            if ticked.crafted.is_some() {
+                crafted = ticked.crafted;
+                break;
+            }
+        }
+        assert_eq!(crafted, Some(OWN_RECIPE_ID.to_owned()), "one run finishes");
+        assert_eq!(bag.has("minecraft:charcoal"), 10, "two batches of five");
+        assert_eq!(mpa.energy, 0, "2 x 8 EU/t x 10 FE x 160 t = 25,600 FE");
+        assert_eq!(bag.count(&RecipeInput::tag(LOG_TAG)), 0, "eight logs taken");
+    }
+
+    #[test]
+    fn an_mpa_with_no_machine_runs_nothing_and_spends_nothing() {
+        let mut mpa = Mpa {
+            formed: true,
+            shape: 0,
+            energy: 25_600,
+            ..Mpa::new()
+        };
+        let table = builtin_recipes();
+        let mut bag = Bag::with_input("minecraft:oak_log", 8);
+        for _ in 0..200 {
+            let ticked = mpa.tick(&mut bag, &table);
+            assert!(!ticked.active);
+        }
+        assert_eq!(bag.has("minecraft:charcoal"), 0);
+        assert_eq!(mpa.energy, 25_600, "no energy is spent without a machine");
+        assert_eq!(bag.count(&RecipeInput::tag(LOG_TAG)), 8);
+    }
+
+    #[test]
+    fn the_machine_count_is_capped_by_the_shell_size() {
+        let mut mpa = mpa_with(20);
+        assert_eq!(mpa.max_batches(), 8, "the smallest shell caps at 8");
+        mpa.shape = 3;
+        assert_eq!(mpa.max_batches(), 20, "the largest caps at 64");
+        mpa.machine = None;
+        assert_eq!(mpa.max_batches(), 0, "no hostable machine, no batch");
+    }
+
+    #[test]
+    fn the_mpa_saved_state_round_trips() {
+        let mpa = Mpa {
+            energy: 1_234,
+            active: Some(OWN_RECIPE_ID.to_owned()),
+            batches: 3,
+            used_milli_fe: 5_000,
+            run_milli_fe: 20_000,
+            per_tick_milli_fe: 500,
+            formed: true,
+            missing: 0,
+            hatches: 3,
+            shape: 1,
+            ..Mpa::new()
+        };
+        let back = Mpa::from_saved(&mpa.saved());
+        assert_eq!(back.energy, mpa.energy);
+        assert_eq!(back.active, mpa.active);
+        assert_eq!(back.batches, mpa.batches);
+        assert_eq!(back.shape, mpa.shape);
+        assert_eq!(back.hatches, mpa.hatches);
+        assert_eq!(back.formed, mpa.formed);
+    }
+
+    #[test]
+    fn the_carried_mpa_craft_recipe_is_the_jars_and_every_glyph_has_a_key() {
+        // The jar's `machines/multi_processing_array/craft.json`, carried as data: a
+        // shaped 3x3 recipe whose every pattern glyph is a key, whose four keys are
+        // the parent items the in-game leg gives, and whose only result is this
+        // package's Multi Processing Array. Each key is a plain item string: the
+        // pin's ingredient reader treats an object as a *typed* compound ingredient,
+        // so the jar's `{"item": ...}` form never loads there - the in-game leg
+        // proves the adapted shape.
+        let text = include_str!(
+            "../data/industrialization_overdrive/recipe/machines/multi_processing_array/craft.json"
+        );
+        let Some(Json::Object(fields)) = parse_json(text) else {
+            panic!("the carried MPA craft recipe is not one JSON object");
+        };
+        let field = |name: &str| {
+            fields
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.clone())
+        };
+        assert_eq!(
+            field("type"),
+            Some(Json::Word("minecraft:crafting_shaped".to_owned())),
+            "the jar's own recipe type"
+        );
+        let Some(Json::Object(key)) = field("key") else {
+            panic!("the carried MPA recipe has no key table");
+        };
+        let Some(Json::Array(pattern)) = field("pattern") else {
+            panic!("the carried MPA recipe has no pattern");
+        };
+        let rows: Vec<String> = pattern
+            .iter()
+            .map(|row| match row {
+                Json::Word(row) => row.clone(),
+                other => panic!("a pattern row is not a word: {other:?}"),
+            })
+            .collect();
+        assert_eq!(rows, ["ADA", "CSC", "ADA"], "the jar's exact pattern");
+        for glyph in rows.iter().flat_map(|row| row.chars()) {
+            assert!(
+                key.iter()
+                    .any(|(name, _)| name.chars().eq(std::iter::once(glyph))),
+                "pattern glyph '{glyph}' has no key: that recipe could never match"
+            );
+        }
+        // How often a glyph appears is how many of that ingredient one craft needs:
+        // the jar's ADA/CSC/ADA is 4 motors, 2 casings, 2 processing units and 1
+        // assembler - nine ingredients. Pinned so a miscount cannot become the recipe.
+        let count = |glyph: char| rows.join("").matches(glyph).count();
+        assert_eq!(
+            (count('A'), count('C'), count('D'), count('S')),
+            (4, 2, 2, 1),
+            "the jar's nine ingredients"
+        );
+        let expected = [
+            ("A", "modern_industrialization:large_advanced_motor"),
+            (
+                "C",
+                "modern_industrialization:solid_titanium_machine_casing",
+            ),
+            ("D", "modern_industrialization:processing_unit"),
+            ("S", "modern_industrialization:assembler"),
+        ];
+        assert_eq!(key.len(), expected.len(), "the jar's four keys");
+        for (glyph, item) in expected {
+            let entry = key
+                .iter()
+                .find(|(name, _)| name == glyph)
+                .map(|(_, value)| value.clone());
+            assert_eq!(entry, Some(Json::Word(item.to_owned())), "key {glyph}");
+        }
+        let Some(Json::Object(result)) = field("result") else {
+            panic!("the carried MPA recipe has no result");
+        };
+        let result_field = |name: &str| {
+            result
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.clone())
+        };
+        assert_eq!(
+            result_field("id"),
+            Some(Json::Word(
+                "industrialization_overdrive:multi_processing_array".to_owned()
+            )),
+            "the recipe makes this package's MPA"
+        );
+        assert_eq!(result_field("count"), Some(Json::Number(1.0)), "one MPA");
     }
 }

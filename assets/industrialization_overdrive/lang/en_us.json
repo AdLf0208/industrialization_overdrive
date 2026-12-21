@@ -1,7 +1,10 @@
 {
   "block.industrialization_overdrive.pyrolyse_oven": "Pyrolyse Oven",
+  "block.industrialization_overdrive.multi_processing_array": "Multi Processing Array",
   "itemGroup.industrialization_overdrive.industrialization_overdrive": "Industrialization Overdrive",
   "pyro_tier.industrialization_overdrive.modern_industrialization.cupronickel_coil": "Cupronickel",
   "pyro_tier.industrialization_overdrive.modern_industrialization.kanthal_coil": "Kanthal",
-  "text.industrialization_overdrive.coils_pyro_tier": "Runs Pyrolyse Oven in batches of up to %d at %s the EU cost."
+  "text.industrialization_overdrive.coils_pyro_tier": "Runs Pyrolyse Oven in batches of up to %d at %s the EU cost.",
+  "text.industrialization_overdrive.multi_processing_array_machine_input": "Insert electric crafting multiblocks to run in parallel.",
+  "text.industrialization_overdrive.multi_processing_array_size": "Machines: %d"
 }

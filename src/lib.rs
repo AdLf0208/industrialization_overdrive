@@ -27,15 +27,20 @@ use mod_api::{
 };
 
 use runtime::{
-    CoilTier, FE_PER_EU, Hatch, OVEN_CAPACITY_FE, OVEN_ID, Oven, OvenRecipe, PROXIED_KIND,
-    RECIPE_KIND, ReadRecipe, RecipeInput, Saved, SlotRead, Slots, Status, Target, WriteOutcome,
-    builtin_recipes, hatch_offsets, match_shape, merge_recipes, move_energy_count, recipes_from,
-    shell_relevant, stores_all, transfer_count,
+    CoilTier, FE_PER_EU, Hatch, MPA_ID, MPA_MACHINE_SLOT, MPA_SLOTS, Mpa, MpaSaved, MpaShapeMatch,
+    OVEN_CAPACITY_FE, OVEN_ID, Oven, OvenRecipe, PROXIED_KIND, RECIPE_KIND, ReadRecipe,
+    RecipeInput, Saved, SlotRead, Slots, Status, Target, WriteOutcome, builtin_recipes,
+    hatch_offsets, machine_recipe_kinds, match_mpa_shape, match_shape, merge_recipes,
+    move_energy_count, mpa_hatch_offsets, mpa_max_machines, recipes_from, shell_relevant,
+    stores_all, transfer_count,
 };
 
-/// The block entity type's name, `industrialization_overdrive:pyrolyse_oven`: the same path as
-/// the block's, so one string names both halves.
+/// The oven's block entity type's name, `industrialization_overdrive:pyrolyse_oven`: the same
+/// path as the block's, so one string names both halves.
 const ENTITY_TYPE: &str = "pyrolyse_oven";
+
+/// The MPA's block entity type's name, `industrialization_overdrive:multi_processing_array`.
+const MPA_ENTITY_TYPE: &str = "multi_processing_array";
 
 /// The controller's item input slot, which the shell's input hatch feeds.
 const INPUT_SLOT: usize = 0;
@@ -45,6 +50,10 @@ const OUTPUT_SLOT: usize = 1;
 
 /// The controller's two slots.
 const SLOTS: usize = 2;
+
+/// One past the controller's output slot: the slots a craft may fill. The MPA's machine slot
+/// sits after it, and is never a product slot.
+const OUTPUT_END: usize = OUTPUT_SLOT + 1;
 
 /// The same two slots as the item-slot API takes them.
 const INPUT_SLOT_ID: u32 = 0;
@@ -105,6 +114,36 @@ impl Hooks for Mod {
         // to anyone else) at run time.
         r.register_recipe_type(RECIPE_KIND);
         r.register_raw_recipe_serializer(RECIPE_KIND, RECIPE_KIND);
+
+        // The Multi Processing Array: a second controller block. Its three slots are the run's
+        // input and output (pumped from the shell's hatches) and the machine slot, which holds
+        // the hosted multiblocks; its buffer is the same LV capacity the oven keeps.
+        let mpa = r.block_key(MPA_ID);
+        let mpa_kind = r
+            .block_entity_type(MPA_ENTITY_TYPE)
+            .blocks(&[MPA_ENTITY_TYPE])
+            .build();
+        let _ = r.block_entity_part(&mpa_kind, MpaPart);
+        r.block_container(
+            &mpa,
+            ModContainer {
+                slots: MPA_SLOTS,
+                faces: std::array::from_fn(|_| (0..MPA_SLOTS).collect()),
+                inputs: vec![0, MPA_MACHINE_SLOT],
+                outputs: vec![1],
+                ..Default::default()
+            },
+        );
+        r.block_energy(
+            &mpa,
+            ModEnergyBuffer {
+                capacity: OVEN_CAPACITY_FE,
+                max_insert: OVEN_CAPACITY_FE,
+                max_extract: 0,
+                insert_faces: [true; 6],
+                extract_faces: [false; 6],
+            },
+        );
     }
 
     /// `/industrialization_overdrive recipes|info`: the readout and the proxied table.
@@ -159,24 +198,34 @@ impl Hooks for Mod {
         else {
             return;
         };
-        if !shell_relevant(old) && !shell_relevant(new) {
-            return;
-        }
         let dimension = event.dimension.key().id();
         let pos = [event.pos.x, event.pos.y, event.pos.z];
-        for offset in controller_offsets() {
-            let controller = [pos[0] - offset[0], pos[1] - offset[1], pos[2] - offset[2]];
-            if level_block(level, controller) != Some(OVEN_ID) {
-                continue;
+        let reader = LevelShell { level };
+        if shell_relevant(old) || shell_relevant(new) {
+            for offset in controller_offsets() {
+                let controller = [pos[0] - offset[0], pos[1] - offset[1], pos[2] - offset[2]];
+                if level_block(level, controller) != Some(OVEN_ID) {
+                    continue;
+                }
+                let matched = match_shape(&reader, controller);
+                queue_match(dimension, controller, MatchAnswer::Oven(matched));
             }
-            let matched = match_shape(&LevelShell { level }, controller);
-            queue_match(dimension, controller, matched);
+        }
+        if runtime::mpa_shell_relevant(old) || runtime::mpa_shell_relevant(new) {
+            for offset in mpa_controller_offsets() {
+                let controller = [pos[0] - offset[0], pos[1] - offset[1], pos[2] - offset[2]];
+                if level_block(level, controller) != Some(MPA_ID) {
+                    continue;
+                }
+                let matched = match_mpa_shape(&reader, controller);
+                queue_match(dimension, controller, MatchAnswer::Mpa(matched));
+            }
         }
     }
 
     /// The end of a level's tick: write the queued shape matches into the controllers' saved
     /// data (which is where the tick and the readout read `formed` from), then pump every formed
-    /// oven's hatches.
+    /// controller's hatches.
     fn level_tick_post(&self, host: HostSide<'_>, event: &mut LevelTickPostEvent) {
         let HostSide::Server(host) = host else {
             return;
@@ -198,37 +247,67 @@ impl Hooks for Mod {
                     entity.data(base),
                 )
             };
-            if kind.as_deref() != Some(OVEN_ID) {
-                continue;
-            }
             let Some(nbt) = nbt else {
                 if entry.retries > 0 {
                     queue_retry(entry);
                 }
                 continue;
             };
-            let codes = hatch_codes(&entry.hatches);
-            let saved = match nbt.get(&"hatchKinds".into()) {
-                Some(Tag::IntArray(values)) => values.clone(),
-                _ => Vec::new(),
+            let answer = match (&entry.answer, kind.as_deref()) {
+                (MatchAnswer::Oven(matched), Some(OVEN_ID)) => {
+                    let codes = hatch_codes(&hatch_offsets(), &matched.hatches);
+                    let saved = match nbt.get(&"hatchKinds".into()) {
+                        Some(Tag::IntArray(values)) => values.clone(),
+                        _ => Vec::new(),
+                    };
+                    let coil = matched.coil.map_or(-1, CoilTier::code);
+                    if be_int(&nbt, "formed") != i32::from(matched.formed)
+                        || be_int(&nbt, "shellMissing") != i32::from(matched.missing)
+                        || be_int(&nbt, "coilTier") != coil
+                        || saved != codes
+                    {
+                        let mut patch = Compound::new();
+                        patch.insert("formed".into(), Tag::Int(i32::from(matched.formed)));
+                        patch.insert("shellMissing".into(), Tag::Int(i32::from(matched.missing)));
+                        patch.insert("coilTier".into(), Tag::Int(coil));
+                        patch.insert("hatchKinds".into(), Tag::IntArray(codes));
+                        let _ = entity.merge_data(host, patch);
+                    }
+                    Some(matched.formed)
+                }
+                (MatchAnswer::Mpa(matched), Some(MPA_ID)) => {
+                    let shape = matched.size.unwrap_or(0);
+                    let codes = hatch_codes(&mpa_hatch_offsets(shape), &matched.hatches);
+                    let saved = match nbt.get(&"hatchKinds".into()) {
+                        Some(Tag::IntArray(values)) => values.clone(),
+                        _ => Vec::new(),
+                    };
+                    let saved_shape = matched
+                        .size
+                        .map_or(-1, |size| i32::try_from(size).unwrap_or(-1));
+                    if be_int(&nbt, "formed") != i32::from(matched.formed)
+                        || be_int(&nbt, "shellMissing") != i32::from(matched.missing)
+                        || be_int(&nbt, "shapeIndex") != saved_shape
+                        || saved != codes
+                    {
+                        let mut patch = Compound::new();
+                        patch.insert("formed".into(), Tag::Int(i32::from(matched.formed)));
+                        patch.insert("shellMissing".into(), Tag::Int(i32::from(matched.missing)));
+                        patch.insert("shapeIndex".into(), Tag::Int(saved_shape));
+                        patch.insert("hatchKinds".into(), Tag::IntArray(codes));
+                        let _ = entity.merge_data(host, patch);
+                    }
+                    Some(matched.formed)
+                }
+                _ => None,
             };
-            let coil = entry.coil.map_or(-1, CoilTier::code);
-            if be_int(&nbt, "formed") != i32::from(entry.formed)
-                || be_int(&nbt, "shellMissing") != i32::from(entry.missing)
-                || be_int(&nbt, "coilTier") != coil
-                || saved != codes
-            {
-                let mut patch = Compound::new();
-                patch.insert("formed".into(), Tag::Int(i32::from(entry.formed)));
-                patch.insert("shellMissing".into(), Tag::Int(i32::from(entry.missing)));
-                patch.insert("coilTier".into(), Tag::Int(coil));
-                patch.insert("hatchKinds".into(), Tag::IntArray(codes));
-                let _ = entity.merge_data(host, patch);
+            if let Some(formed_now) = answer {
+                set_formed(&dimension, entry.pos, formed_now);
             }
-            set_formed(&dimension, entry.pos, entry.formed);
         }
-        // Every formed oven pumps its hatches once a tick: the run's own two slots are internal,
-        // and the shell's hatches are the inventory a hopper, a pipe or a player reaches.
+        // Every formed controller pumps its hatches once a tick: the run's own slots are
+        // internal, and the shell's hatches are the inventory a hopper, a pipe or a player
+        // reaches.
         for pos in formed_in(&dimension) {
             if !pump_hatches(host, event.level, pos) {
                 set_formed(&dimension, pos, false);
@@ -320,6 +399,174 @@ impl BlockEntityPart for OvenPart {
     }
 }
 
+/// The MPA's block entity Part: the same shape as the oven's, over the machines it hosts.
+///
+/// The machine slot is ordinary container state (the engine saves it in `Items`), so the Part
+/// reads it every tick: the stack's item decides which recipe kinds the run reads, and its
+/// count is the batch size.
+struct MpaPart;
+
+#[mod_api::horizon_part]
+impl BlockPart for MpaPart {}
+
+#[mod_api::horizon_part]
+impl BlockEntityPart for MpaPart {
+    fn block_entity(
+        &self,
+        _level: LevelSide,
+        _event: &mut BlockEntityEvent<'_>,
+    ) -> Option<Compound> {
+        Some(Compound::new())
+    }
+
+    fn block_entity_ticks(&self, _host: &dyn Host, event: &mut BlockEntityTicksEvent<'_>) {
+        event.ticks = true;
+    }
+
+    /// A loaded MPA that saved `formed` rejoins the pump list: a world reload fires no
+    /// `block_changed`.
+    fn block_entity_on_load(&self, host: HostSide<'_>, event: &mut BlockEntityOnLoadEvent) {
+        let HostSide::Server(host) = host else {
+            return;
+        };
+        let base: &dyn Host = &*host;
+        let (Some(level), Some(pos), Some(nbt)) = (
+            event.entity.level(base),
+            event.entity.position(base),
+            event.entity.data(base),
+        ) else {
+            return;
+        };
+        let Some(dimension) = level.dimension().id(base) else {
+            return;
+        };
+        if be_int(&nbt, "formed") != 0 {
+            set_formed(&dimension, pos, true);
+        }
+    }
+
+    /// One tick of the MPA: read the machine slot, then run the hosted recipe table at the
+    /// machines' batch size.
+    fn block_entity_tick(&self, host: &mut dyn ServerHost, event: &mut BlockEntityTickEvent<'_>) {
+        let fields = &mut *event.entity;
+        let fresh = !fields.data.is_empty() && fields.items.len() >= MPA_SLOTS;
+        if !fresh {
+            fields.items.resize(MPA_SLOTS, None);
+            fields.data = vec![SLOTS_READY];
+        }
+        let before = mpa_state(&fields.nbt);
+        let mut state = before.clone();
+        let (machine, count) = {
+            let base: &dyn Host = &*host;
+            match fields.items.get(MPA_MACHINE_SLOT).and_then(Option::as_ref) {
+                Some(stack) => (Some(stack.item().id(base)), stack.count()),
+                None => (None, 0),
+            }
+        };
+        let hosted = machine.as_deref().and_then(machine_recipe_kinds).is_some();
+        state.machine = machine.filter(|_| hosted);
+        state.machines = if hosted { count } else { 0 };
+        let table = if hosted {
+            recipe_table(&*host)
+        } else {
+            Arc::new(Vec::new())
+        };
+        let ticked = {
+            let mut slots = SlotsView {
+                host,
+                items: &mut fields.items,
+            };
+            state.tick(&mut slots, &table)
+        };
+        if ticked.active || ticked.crafted.is_some() || state.saved() != before.saved() {
+            store_mpa(&mut fields.nbt, &state);
+        } else if fresh {
+            *event.reply = BlockEntityTickReply::Unchanged;
+        }
+    }
+}
+
+/// The MPA a saved compound describes; `formed`, `shellMissing`, `shapeIndex` and `hatchKinds`
+/// are the shape match's answer.
+fn mpa_state(nbt: &Compound) -> Mpa {
+    let hatches = hatch_layout(MPA_ID, nbt).1.iter().flatten().count();
+    Mpa::from_saved(&MpaSaved {
+        energy: be_int(nbt, "energy"),
+        used_milli_fe: be_long(nbt, "usedEnergy"),
+        run_milli_fe: be_long(nbt, "recipeEnergy"),
+        per_tick_milli_fe: be_long(nbt, "recipeMaxEu"),
+        batches: u32::try_from(be_int(nbt, "batches").max(0)).unwrap_or(0),
+        active: be_string(nbt, "activeRecipe"),
+        formed: be_int(nbt, "formed") != 0,
+        missing: u8::try_from(be_int(nbt, "shellMissing").clamp(0, 80)).unwrap_or(0),
+        hatches: u32::try_from(hatches).unwrap_or(u32::MAX),
+        shape: usize::try_from(be_int(nbt, "shapeIndex").max(0)).unwrap_or(0),
+    })
+}
+
+/// Writes the MPA's run back under upstream's field names, leaving the match's keys alone.
+fn store_mpa(nbt: &mut Compound, state: &Mpa) {
+    let saved = state.saved();
+    set_be_int(nbt, "energy", saved.energy);
+    set_be_long(nbt, "usedEnergy", saved.used_milli_fe);
+    set_be_long(nbt, "recipeEnergy", saved.run_milli_fe);
+    set_be_long(nbt, "recipeMaxEu", saved.per_tick_milli_fe);
+    set_be_int(
+        nbt,
+        "batches",
+        i32::try_from(saved.batches).unwrap_or(i32::MAX),
+    );
+    set_be_string(nbt, "activeRecipe", saved.active.as_deref());
+}
+
+/// The item id in one of a block entity's container slots, read from its saved `Items`.
+fn be_item_id(nbt: &Compound, slot: usize) -> Option<String> {
+    let Some(Tag::List(items)) = nbt.get(&"Items".into()) else {
+        return None;
+    };
+    for item in items {
+        let Tag::Compound(entry) = item else {
+            continue;
+        };
+        let entry_slot = match entry.get(&"Slot".into()) {
+            Some(Tag::Byte(value)) => i32::from(*value),
+            Some(Tag::Int(value)) => *value,
+            _ => continue,
+        };
+        if usize::try_from(entry_slot).ok() != Some(slot) {
+            continue;
+        }
+        if let Some(Tag::String(id)) = entry.get(&"id".into()) {
+            return Some(id.to_string_lossy());
+        }
+    }
+    None
+}
+
+/// The count in one of a block entity's container slots, read from its saved `Items`.
+fn be_item_count(nbt: &Compound, slot: usize) -> u32 {
+    let Some(Tag::List(items)) = nbt.get(&"Items".into()) else {
+        return 0;
+    };
+    for item in items {
+        let Tag::Compound(entry) = item else {
+            continue;
+        };
+        let entry_slot = match entry.get(&"Slot".into()) {
+            Some(Tag::Byte(value)) => i32::from(*value),
+            Some(Tag::Int(value)) => *value,
+            _ => continue,
+        };
+        if usize::try_from(entry_slot).ok() != Some(slot) {
+            continue;
+        }
+        if let Some(Tag::Int(count)) = entry.get(&"count".into()) {
+            return u32::try_from(*count).unwrap_or(0);
+        }
+    }
+    0
+}
+
 /// The block entity's slots seen through [`Slots`]: slot 0 in, slot 1 out, each one stack of the
 /// item's own `max_stack_size`.
 struct SlotsView<'a> {
@@ -385,7 +632,7 @@ impl Slots for SlotsView<'_> {
         };
         let stack_size = self.stack_size(key);
         let mut room = 0;
-        for index in OUTPUT_SLOT..self.items.len() {
+        for index in OUTPUT_SLOT..OUTPUT_END {
             match self.slot(index) {
                 Some(stack) if stack.item() == key => {
                     room += stack_size.saturating_sub(stack.count());
@@ -403,7 +650,7 @@ impl Slots for SlotsView<'_> {
         };
         let stack_size = self.stack_size(key);
         let mut left = amount;
-        for index in OUTPUT_SLOT..self.items.len() {
+        for index in OUTPUT_SLOT..OUTPUT_END {
             if left == 0 {
                 break;
             }
@@ -437,7 +684,7 @@ impl Slots for SlotsView<'_> {
             };
             wanted.push((key, *amount));
         }
-        let slots: Vec<Option<(ItemKey, u32)>> = self.items[OUTPUT_SLOT..]
+        let slots: Vec<Option<(ItemKey, u32)>> = self.items[OUTPUT_SLOT..OUTPUT_END]
             .iter()
             .map(|slot| slot.as_ref().map(|stack| (stack.item(), stack.count())))
             .collect();
@@ -523,6 +770,29 @@ fn be_hatch_kinds(nbt: &Compound) -> Vec<Option<Hatch>> {
         .collect()
 }
 
+/// The hatchable positions of a controller kind and the kinds they hold: the oven's layout is
+/// fixed, the MPA's depends on the shell size it saved.
+fn hatch_layout(block: &str, nbt: &Compound) -> (Vec<[i32; 3]>, Vec<Option<Hatch>>) {
+    let offsets = if block == MPA_ID {
+        mpa_hatch_offsets(usize::try_from(be_int(nbt, "shapeIndex").max(0)).unwrap_or(0))
+    } else {
+        hatch_offsets()
+    };
+    let codes = be_hatch_codes(nbt);
+    let kinds = offsets
+        .iter()
+        .enumerate()
+        .map(|(index, _)| {
+            codes
+                .get(index)
+                .copied()
+                .filter(|code| *code >= 0)
+                .and_then(Hatch::from_code)
+        })
+        .collect();
+    (offsets, kinds)
+}
+
 /// The saved oven; `formed`, `shellMissing`, `hatchKinds` and `coilTier` are the shape match's
 /// answer, written by [`Hooks::level_tick_post`] rather than by the tick.
 fn oven_state(nbt: &Compound) -> Oven {
@@ -556,23 +826,29 @@ fn store(nbt: &mut Compound, state: &Oven) {
     set_be_string(nbt, "activeRecipe", saved.active.as_deref());
 }
 
+/// The answer a shape match produced, per controller kind.
+#[derive(Debug, Clone)]
+enum MatchAnswer {
+    /// An oven's match, with its coil tier.
+    Oven(runtime::ShapeMatch),
+    /// The MPA's match, with the shell size that matched.
+    Mpa(MpaShapeMatch),
+}
+
 /// A shape match waiting for the level's tick to end, so it can be written into the
 /// controller's saved data (a `block_changed` host is read-only).
 #[derive(Debug, Clone)]
 struct PendingMatch {
     dimension: String,
     pos: [i32; 3],
-    formed: bool,
-    missing: u8,
-    hatches: Vec<([i32; 3], Hatch)>,
-    coil: Option<CoilTier>,
+    answer: MatchAnswer,
     retries: u8,
 }
 
 /// How many times a match may wait for its controller's block entity.
 const PENDING_RETRIES: u8 = 4;
 
-/// How many matches may wait at once: a whole shell built in one tick is 33 positions, and a
+/// How many matches may wait at once: a whole shell built in one tick is 80 positions, and a
 /// queue that can never be drained must not grow without bound.
 const PENDING_CAP: usize = 512;
 
@@ -586,7 +862,7 @@ fn pending() -> MutexGuard<'static, Vec<PendingMatch>> {
 }
 
 /// Queues a match, replacing an older answer for the same controller.
-fn queue_match(dimension: &str, pos: [i32; 3], matched: runtime::ShapeMatch) {
+fn queue_match(dimension: &str, pos: [i32; 3], answer: MatchAnswer) {
     let mut queue = pending();
     queue.retain(|entry| !(entry.dimension == dimension && entry.pos == pos));
     if queue.len() >= PENDING_CAP {
@@ -595,10 +871,7 @@ fn queue_match(dimension: &str, pos: [i32; 3], matched: runtime::ShapeMatch) {
     queue.push(PendingMatch {
         dimension: dimension.to_owned(),
         pos,
-        formed: matched.formed,
-        missing: matched.missing,
-        hatches: matched.hatches,
-        coil: matched.coil,
+        answer,
         retries: PENDING_RETRIES,
     });
 }
@@ -663,15 +936,25 @@ fn controller_offsets() -> Vec<[i32; 3]> {
     offsets
 }
 
-/// The `hatchKinds` array a controller saves: one code per hatchable position, in
-/// [`hatch_offsets`] order, `-1` for a position holding no hatch.
-fn hatch_codes(hatches: &[([i32; 3], Hatch)]) -> Vec<i32> {
-    hatch_offsets()
+/// The same for the MPA: the largest shell's member offsets contain every smaller shell's.
+fn mpa_controller_offsets() -> Vec<[i32; 3]> {
+    let mut offsets: Vec<[i32; 3]> = runtime::mpa_shell(runtime::MPA_DEPTHS.len() - 1)
         .into_iter()
+        .map(|member| member.offset)
+        .collect();
+    offsets.push([0, 0, 0]);
+    offsets
+}
+
+/// The `hatchKinds` array a controller saves: one code per hatchable position, in `offsets`
+/// order, `-1` for a position holding no hatch.
+fn hatch_codes(offsets: &[[i32; 3]], hatches: &[([i32; 3], Hatch)]) -> Vec<i32> {
+    offsets
+        .iter()
         .map(|offset| {
             hatches
                 .iter()
-                .find(|(at, _)| *at == offset)
+                .find(|(at, _)| at == offset)
                 .map(|(_, kind)| kind.code())
                 .unwrap_or(-1)
         })
@@ -684,17 +967,20 @@ fn pump_hatches(host: &mut dyn ServerHost, level: LevelRef, pos: [i32; 3]) -> bo
     let Some(controller) = host.block_entity(level, pos) else {
         return false;
     };
-    let kinds = {
+    let (offsets, kinds) = {
         let base: &dyn Host = &*host;
+        let kind = controller
+            .kind(base)
+            .map(|kind| kind.id(base))
+            .unwrap_or_default();
         controller
             .data(base)
-            .map(|nbt| be_hatch_kinds(&nbt))
+            .map(|nbt| hatch_layout(&kind, &nbt))
             .unwrap_or_default()
     };
     if kinds.iter().all(Option::is_none) {
         return true;
     }
-    let offsets = hatch_offsets();
     let seal = host.transaction_open();
     // A move writes both of its sides inside this one transaction. A refused read or a refused
     // write aborts the whole tick's pump, so no hatch is left half-moved: a committed source with
@@ -1005,7 +1291,7 @@ fn entity_at(
     host.block_entity(level, pos)
 }
 
-/// `/industrialization_overdrive info <pos>`: the oven's buffer, run, tier and shell.
+/// `/industrialization_overdrive info <pos>`: a controller's buffer, run, shell and machines.
 fn report(host: &mut dyn ServerHost, command: &CommandInvocation) {
     let Some(pos) = block_pos(command) else {
         say(host, "Usage: /industrialization_overdrive info <x> <y> <z>");
@@ -1025,47 +1311,101 @@ fn report(host: &mut dyn ServerHost, command: &CommandInvocation) {
             .kind(base)
             .map(|kind| kind.id(base))
             .unwrap_or_default();
-        if id != OVEN_ID {
-            say(
-                host,
-                "That block entity is not this mod's pyrolyse oven; nothing was read.",
-            );
-            return;
-        }
-        let status: Status = oven_state(&nbt).status();
-        let table = recipe_table(base);
-        let (own, proxied) = table_counts(&table);
         let now = entity
             .level(base)
             .and_then(|level| level.game_time(base))
             .unwrap_or(0);
-        let active = status.active.as_deref().unwrap_or("none");
-        let formed = if status.formed { "true" } else { "false" };
-        let names = be_hatch_kinds(&nbt)
-            .iter()
-            .flatten()
-            .map(|kind| kind.name())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let eu = status.energy / FE_PER_EU;
-        format!(
-            "{id} at {},{},{}: {}/{} FE ({} EU), progress {}/1000, {} FE/t, formed {formed}, missing {}, hatches {} [{names}], tier {} (batch {}, x{}), recipes own {own} + proxied {proxied}, active {active}, t={now}",
-            pos[0],
-            pos[1],
-            pos[2],
-            status.energy,
-            OVEN_CAPACITY_FE,
-            eu,
-            status.progress_permille,
-            status.fe_per_tick,
-            status.missing,
-            status.hatches,
-            status.coil.name(),
-            status.coil.batch(),
-            cost_multiplier(status.coil),
-        )
+        match id.as_str() {
+            OVEN_ID => oven_line(base, &nbt, pos, now),
+            MPA_ID => mpa_line(base, &nbt, pos, now),
+            _ => {
+                say(
+                    host,
+                    "That block entity is not this mod's pyrolyse oven or multi processing array; nothing was read.",
+                );
+                return;
+            }
+        }
     };
     say(host, line);
+}
+
+/// The oven's readout line.
+fn oven_line(host: &dyn Host, nbt: &Compound, pos: [i32; 3], now: i64) -> String {
+    let status: Status = oven_state(nbt).status();
+    let table = recipe_table(host);
+    let (own, proxied) = table_counts(&table);
+    let active = status.active.as_deref().unwrap_or("none");
+    let formed = if status.formed { "true" } else { "false" };
+    let names = be_hatch_kinds(nbt)
+        .iter()
+        .flatten()
+        .map(|kind| kind.name())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let eu = status.energy / FE_PER_EU;
+    format!(
+        "{OVEN_ID} at {},{},{}: {}/{} FE ({} EU), progress {}/1000, {} FE/t, formed {formed}, missing {}, hatches {} [{names}], tier {} (batch {}, x{}), recipes own {own} + proxied {proxied}, active {active}, t={now}",
+        pos[0],
+        pos[1],
+        pos[2],
+        status.energy,
+        OVEN_CAPACITY_FE,
+        eu,
+        status.progress_permille,
+        status.fe_per_tick,
+        status.missing,
+        status.hatches,
+        status.coil.name(),
+        status.coil.batch(),
+        cost_multiplier(status.coil),
+    )
+}
+
+/// The MPA's readout line: the same fields plus the shell size, its machine cap and the hosted
+/// machines, which is what the in-game assertion reads.
+fn mpa_line(host: &dyn Host, nbt: &Compound, pos: [i32; 3], now: i64) -> String {
+    let state = mpa_state(nbt);
+    let machine = be_item_id(nbt, MPA_MACHINE_SLOT).filter(|id| machine_recipe_kinds(id).is_some());
+    let machines = machine.as_ref().map_or(0, |_| {
+        be_item_count(nbt, MPA_MACHINE_SLOT).min(mpa_max_machines(state.shape))
+    });
+    let recipes = if machine.is_some() {
+        recipe_table(host).len()
+    } else {
+        0
+    };
+    let (_, kinds) = hatch_layout(MPA_ID, nbt);
+    let names = kinds
+        .iter()
+        .flatten()
+        .map(|kind| kind.name())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let active = state.active.as_deref().unwrap_or("none");
+    let formed = if state.formed { "true" } else { "false" };
+    let progress = if state.run_milli_fe > 0 {
+        (state.used_milli_fe * 1_000 / state.run_milli_fe).clamp(0, 1_000)
+    } else {
+        0
+    };
+    let eu = state.energy / FE_PER_EU;
+    format!(
+        "{MPA_ID} at {},{},{}: {}/{} FE ({} EU), progress {progress}/1000, {} FE/t, formed {formed}, missing {}, hatches {} [{names}], shape {} (max machines {}), machines {} [{}], recipes {recipes}, active {active}, t={now}",
+        pos[0],
+        pos[1],
+        pos[2],
+        state.energy,
+        OVEN_CAPACITY_FE,
+        eu,
+        state.per_tick_milli_fe / 1_000,
+        state.missing,
+        state.hatches,
+        state.shape,
+        mpa_max_machines(state.shape),
+        machines,
+        machine.as_deref().unwrap_or("none"),
+    )
 }
 
 /// The cost multiplier as the readout prints it (`1.0`, `0.75`).

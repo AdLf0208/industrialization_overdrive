@@ -1,7 +1,8 @@
-# Industrialization Overdrive — Pyrolyse Oven (Horizon)
+# Industrialization Overdrive — Pyrolyse Oven and Multi Processing Array (Horizon)
 
 A Horizon 26.3 port of [Industrialization Overdrive](https://github.com/WhitePhant0m/Industrialization-Overdrive)
-1.14.0 by WhitePhant0m (MIT). This package ships the mod's core machine, the **Pyrolyse Oven**.
+1.14.0 by WhitePhant0m (MIT). This package ships two of the mod's machines: the **Pyrolyse Oven**
+and the **Multi Processing Array**.
 
 **Requires `modern_industrialization`** (the campaign's port, 0.2.3 or newer; the package declares
 it in `horizon-mod.toml`, so a game without the parent refuses to load it by name): the oven is
@@ -33,16 +34,37 @@ recipe that would make **two distinct items** is refused: the oven's output is o
 whole result could not be stored atomically, and nothing is spent on it.
 
 The ore-processing by-product (creosote) is **not** produced yet: Horizon cannot store another
-mod's fluid in a block-entity tank at this version, so that output is dropped. The oven has no
-crafting recipe in this version either — three of its ingredients are parent items the parent port
-does not ship yet — so in survival you cannot build it for now.
+mod's fluid in a block-entity tank at this version, so that output is dropped. The oven **is**
+craftable now: the jar's own shaped recipe (`MCM/OHO/BCB` - electronic circuits, coke ovens, an
+advanced machine hull, cupronickel wire and bronze-plated bricks) is carried in this package and
+runs in a crafting table; its parent-machine (`assembler`) variant is not carried, because the
+parent's assembler only runs its own compiled-in rows and never reads another package's recipe
+file.
+
+## The Multi Processing Array
+
+A 3 wide × 3 tall × N deep multiblock (N = 3, 5, 7 or 9) of the parent's
+`solid_titanium_machine_casing`, a `titanium_machine_casing_pipe` centre column and glass windows.
+The controller is the front-centre on the middle row. The front face takes energy input hatches,
+the top row item and fluid input hatches, the bottom row item and fluid output hatches. The four
+nested sizes cap the hosted machines at 8, 16, 32 and 64 (the largest shell it can prove wins).
+
+Its machine slot takes a stack of **electric crafting multiblock** items - this package's own
+`pyrolyse_oven` is the one this campaign ships - and it runs that machine's recipes in batches:
+one batch per hosted machine, at the MPA's own EU cost multiplier (upstream's default ×1.0). With
+no machine in the slot nothing runs and no energy is spent.
+
+It is craftable too: the jar's own shaped recipe (`ADA/CSC/ADA` - four large advanced motors, two
+solid titanium machine casings, two processing units and an assembler) is carried in this package
+and runs in a crafting table. Its `assembler` variant is not carried, for the same reason as the
+oven's.
 
 ## Commands
 
 | command | what it answers |
 |---|---|
-| `/industrialization_overdrive info <x> <y> <z>` | the oven's buffer, run progress, rate, `formed`, how many members are missing, the hatch layout, the tier and how many recipes it runs |
-| `/industrialization_overdrive recipes` | the recipe table it runs: its own recipe and the parent's coke recipes read by type |
+| `/industrialization_overdrive info <x> <y> <z>` | a controller's buffer, run progress, rate, `formed`, how many members are missing, the hatch layout, and for the oven the tier and recipe counts, for the MPA the shell size, its machine cap, the hosted machines and the recipe count |
+| `/industrialization_overdrive recipes` | the oven's recipe table: its own recipe and the parent's coke recipes read by type |
 
 Both are read-only readouts of **this oven's own** state (upstream has a GUI instead). They read no
 other holder's inventory: `/data get block <x> <y> <z> Items` is vanilla's own read when a harness

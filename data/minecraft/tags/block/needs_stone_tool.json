@@ -1,5 +1,6 @@
 {
   "values": [
-    "industrialization_overdrive:pyrolyse_oven"
+    "industrialization_overdrive:pyrolyse_oven",
+    "industrialization_overdrive:multi_processing_array"
   ]
 }
